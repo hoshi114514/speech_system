@@ -1,0 +1,2 @@
+#include "support.h"
+int main(int argc,char**argv){try{require(argc==3,"Usage: tokenize CONFIG REPO_ROOT");NativeConfig cfg(argv[1],argv[2]);VoiceTokenizer t;require(t.loadFromHF(cfg.file("tokenizer")),"tokenizer");std::string line;while(std::getline(std::cin,line)){J out=J::array();for(auto& text:J::parse(line))out.push_back(t.encode(text.get<std::string>()));std::cout<<out.dump()<<std::endl;}return 0;}catch(const std::exception&e){std::cerr<<e.what()<<std::endl;return 1;}}

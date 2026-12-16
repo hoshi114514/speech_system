@@ -1,0 +1,90 @@
+{
+  "scope": "application source and SDK patch only; excludes models, engines and full SDK",
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 9892,
+      "sha256": "2d8e1fff31f11e7a87234d71cc2734695d3cfe500ac987623d5406e8f04bd12f"
+    },
+    {
+      "path": "build_engine.sh",
+      "bytes": 1276,
+      "sha256": "ee608d9e5bd3b85f4ec0e7d8342d742be8b607256a31fde00229dd328a42c513"
+    },
+    {
+      "path": "build_runtime.sh",
+      "bytes": 1599,
+      "sha256": "eb5916e26dbf9b8b335192b1c4d0c98229182bce77a986d975fbb45963b864bc"
+    },
+    {
+      "path": "edge_llm.py",
+      "bytes": 8874,
+      "sha256": "df9cdaeecd82fcce94b1551ba73a746f4b692fd24b24d935dd4b69ff336da21f"
+    },
+    {
+      "path": "env.sh",
+      "bytes": 823,
+      "sha256": "1bade0f83d4f5c8e48b43235d1bc31cdefcbb05e15137dc938a1595b99671d45"
+    },
+    {
+      "path": "example_chat.py",
+      "bytes": 1955,
+      "sha256": "8aa1ef66694d9154419769c926b213df71b5f1b39d1d4bd9834cb8f1004cb0c4"
+    },
+    {
+      "path": "example_ws_client.py",
+      "bytes": 3840,
+      "sha256": "6018a53da29143addaaa5e2a9861d5ebb0faa24bebc633580ff1d0045211515f"
+    },
+    {
+      "path": "persona.md",
+      "bytes": 8425,
+      "sha256": "18728294e7672b963a72e0d76371f70f7e1bb4072d98e99776351725e2db2446"
+    },
+    {
+      "path": "provenance/sdk_dirty.patch",
+      "bytes": 42596,
+      "sha256": "0cde54a7785073ebcabc1aee9867160d9643481edc937587b2e6eddaf023ea58"
+    },
+    {
+      "path": "provenance/sdk_extra/cpp/profiling/ttsStageProfile.h",
+      "bytes": 5007,
+      "sha256": "71a487fb5260d5026d5bd829e0753e231b7c3d0e411b6baa011562291b49a089"
+    },
+    {
+      "path": "provenance/sdk_source.json",
+      "bytes": 713,
+      "sha256": "976cef31915d7404bf23889db66fab5a7589efa1305a8302cb06d0a8c93a0cc0"
+    },
+    {
+      "path": "requirements-ws.txt",
+      "bytes": 19,
+      "sha256": "694038871cae982871d29350303dc1a4661f025dd8ec151031109a8bab598cdf"
+    },
+    {
+      "path": "run_chat.sh",
+      "bytes": 163,
+      "sha256": "bd447ea215983cfacb06203f6fc49f9e40872d4f2bdb562011e70cc732fa0c88"
+    },
+    {
+      "path": "run_ws.sh",
+      "bytes": 160,
+      "sha256": "4eb1605b4efb4ab5b2f930734df0ed2dd790b17609e2f77faddfed4c24f45961"
+    },
+    {
+      "path": "test_ws_bridge.py",
+      "bytes": 8253,
+      "sha256": "17c4ad75e64660b7fd757dba4189d6fa984285a6bfbb4097f04f852350c5eabe"
+    },
+    {
+      "path": "tools/verify_package.py",
+      "bytes": 893,
+      "sha256": "ca7026561dc98f1d20ba7c00d9ca397a914a2a6e0546083f46da2aee58006986"
+    },
+    {
+      "path": "ws_bridge.py",
+      "bytes": 17880,
+      "sha256": "f95716a9fee7ab12c837e7e05430029883c47977c4778c486d6b6539f7776505"
+    }
+  ]
+}

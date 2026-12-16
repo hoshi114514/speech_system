@@ -1,0 +1,40 @@
+# Qwen local SDK and review-only personal/experimental sources
+/qwen/sdk/
+/qwen/provenance/*
+!/qwen/provenance/sdk_source.json
+!/qwen/provenance/sdk_dirty.patch
+!/qwen/provenance/sdk_extra/
+/qwen/tools/quantize*.py
+/qwen/tools/retry_awq.py
+/qwen/tools/export*.py
+/qwen/tools/inspect_vocab.py
+
+# Agent/editor-local metadata inside vendored SDK
+**/sdk/.claude/
+
+**/model/
+**/engines/
+
+# Runtime/build artifacts and generated data
+**/build/
+**/*.o
+**/*.so
+**/*.engine
+**/*.plan
+**/*.pyc
+**/__pycache__/
+**/tmp/
+**/results/
+**/outputs/
+**/logs/
+**/*.log
+**/*.wav
+**/*.f32
+
+# Local secrets and machine-specific overrides
+.env
+.env.*
+**/runtime.local.json
+
+# Local deployment model archives and weights, transferred separately
+/models/

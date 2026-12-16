@@ -1,0 +1,891 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 486402b..eb5dd24 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES.
++# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES.
+ # All rights reserved. SPDX-License-Identifier: Apache-2.0
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License"); you may not
+@@ -68,6 +68,11 @@ if(NOT DEFINED AARCH64_BUILD)
+   endif()
+ endif()
+ 
++# Allow workstation reproduction to compile only the GPU being tested.
++if(DEFINED EDGELLM_CUDA_ARCHITECTURES)
++  set(CMAKE_CUDA_ARCHITECTURES ${EDGELLM_CUDA_ARCHITECTURES})
++endif()
++
+ # Orin/JetPack cuda.h may lack cudaLibrary_t; GDN runner uses compat typedef
+ # when this is set.
+ if(DEFINED EMBEDDED_TARGET AND EMBEDDED_TARGET STREQUAL "jetson-orin")
+diff --git a/cpp/runtime/decoding/vanillaDecoder.cpp b/cpp/runtime/decoding/vanillaDecoder.cpp
+index e055292..5780bd0 100644
+--- a/cpp/runtime/decoding/vanillaDecoder.cpp
++++ b/cpp/runtime/decoding/vanillaDecoder.cpp
+@@ -68,8 +68,17 @@ bool VanillaDecoder::decodeStep(DecodingInferenceContext& context)
+     check::check(
+         mRuntime.base.pipelineIO.inputsEmbeds.reshape({activeBatchSize, 1, mRuntime.deployment.base.hiddenSize}),
+         "Tensor reshape failed");
+-    kernel::embeddingLookup(mRuntime.preprocess.idsInput, mRuntime.preprocess.embedding.table,
+-        mRuntime.preprocess.embedding.scalesAsOptional(), mRuntime.base.pipelineIO.inputsEmbeds, context.stream);
++    if (mRuntime.preprocess.embedding.mapped)
++    {
++        // IDs are already on the host; avoid a needless D2H round trip in mmap mode.
++        Tensor hostIds(hostPackedTokenIdsData, {activeBatchSize, 1}, DeviceType::kCPU, nvinfer1::DataType::kINT32);
++        mRuntime.preprocess.embedding.lookup(hostIds, mRuntime.base.pipelineIO.inputsEmbeds, context.stream);
++    }
++    else
++    {
++        mRuntime.preprocess.embedding.lookup(
++            mRuntime.preprocess.idsInput, mRuntime.base.pipelineIO.inputsEmbeds, context.stream);
++    }
+ 
+     check::check(
+         mRuntime.base.pipelineIO.outputLogits.reshape({activeBatchSize, mRuntime.deployment.base.outputVocabSize}),
+diff --git a/cpp/runtime/legacy/llmEngineRunner.h b/cpp/runtime/legacy/llmEngineRunner.h
+index 6b8a8f0..e0f6d58 100644
+--- a/cpp/runtime/legacy/llmEngineRunner.h
++++ b/cpp/runtime/legacy/llmEngineRunner.h
+@@ -27,6 +27,7 @@
+ #include <filesystem>
+ #include <nlohmann/json.hpp>
+ #include <optional>
++#include <string>
+ #include <unordered_map>
+ 
+ namespace trt_edgellm
+@@ -132,6 +133,24 @@ public:
+     //! @return Engine configuration structure
+     LLMEngineRunnerConfig getEngineConfig() const noexcept;
+ 
++    //! @brief Return detailed TensorRT engine-layer metadata for diagnostics.
++    //! @note Intended for offline inspection; this does not execute the engine.
++    std::string getEngineInspectorJson() const
++    {
++        if (!mEngine)
++        {
++            return {};
++        }
++        std::unique_ptr<nvinfer1::IEngineInspector> inspector{mEngine->createEngineInspector()};
++        if (!inspector)
++        {
++            return {};
++        }
++        char const* const information
++            = inspector->getEngineInformation(nvinfer1::LayerInformationFormat::kJSON);
++        return information != nullptr ? std::string(information) : std::string{};
++    }
++
+     //! @brief Bind a dynamic lm_head weight tensor to the engine
+     //!
+     //! Used by CodePredictor to select which lm_head to use for each RVQ layer.
+diff --git a/cpp/runtime/llmInferenceRuntime.cpp b/cpp/runtime/llmInferenceRuntime.cpp
+index b41c5f3..afb564f 100644
+--- a/cpp/runtime/llmInferenceRuntime.cpp
++++ b/cpp/runtime/llmInferenceRuntime.cpp
+@@ -97,6 +97,19 @@ void LLMInferenceRuntime::initializeCommon(std::string const& engineDir, std::st
+ 
+     mDeployment = createDeploymentConfig(baseConfigPath, draftConfigPath, draftingConfig);
+ 
++    if (mEmbedding.mapped)
++    {
++        ELLM_CHECK(!draftingConfig.has_value() && !mDeployment.base.isSpecDecodeBase
++                && mDeployment.base.specDecodeType == SpecDecodeMode::kNONE,
++            "CPU mmap embedding does not support speculative decoding (EAGLE/MTP)");
++        ELLM_CHECK(multimodalEngineDir.empty() && mDeployment.base.imageTokenId < 0
++                && mDeployment.base.audioTokenId < 0 && mDeployment.base.numDeepstackFeatures == 0,
++            "CPU mmap embedding supports pure-text models only, not multimodal/TTS");
++        ELLM_CHECK(mEmbedding.mapped->vocabSize == mDeployment.base.vocabSize
++                && mEmbedding.mapped->hiddenSize == mDeployment.base.hiddenSize,
++            "CPU mmap embedding shape does not match engine config");
++    }
++
+     ELLM_CHECK(mDeployment.base.numDeepstackFeatures <= 0 || !multimodalEngineDir.empty(),
+         "--multimodalEngineDir is required for VLM engine.");
+ 
+diff --git a/cpp/runtime/llmInferenceRuntime.h b/cpp/runtime/llmInferenceRuntime.h
+index cdca95b..ba359b0 100644
+--- a/cpp/runtime/llmInferenceRuntime.h
++++ b/cpp/runtime/llmInferenceRuntime.h
+@@ -160,6 +160,10 @@ public:
+     //! Get the embedding table (for Talker streaming pipeline)
+     rt::Tensor const& getEmbeddingTable() const
+     {
++        if (mEmbedding.mapped)
++        {
++            throw std::runtime_error("CPU mmap embedding cannot expose a GPU table to the TTS/Thinker pipeline");
++        }
+         return mEmbedding.table;
+     }
+ 
+diff --git a/cpp/runtime/llmRuntimeUtils.cpp b/cpp/runtime/llmRuntimeUtils.cpp
+index 8b5b30f..bc82e65 100644
+--- a/cpp/runtime/llmRuntimeUtils.cpp
++++ b/cpp/runtime/llmRuntimeUtils.cpp
+@@ -23,6 +23,17 @@
+ #include "common/stringUtils.h"
+ #include "kernels/posEncoding/initializeCosSinCache.h"
+ #include "runtime/streaming.h" // For SlotStreamState (explicit compactVector instantiation)
++#include "common/cudaMacros.h"
++#include "kernels/embeddingKernels/embeddingKernels.h"
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <limits>
++#include <set>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <optional>
+ #include <ostream>
+ #include <sstream>
+@@ -370,8 +381,166 @@ std::vector<int32_t> buildBatchMapping(std::vector<int8_t> const& finishedStates
+ // Embedding Loading Utilities
+ //=============================================================================
+ 
++namespace
++{
++//! Parse only the supported single-table FP16 layout; reject malformed sizes before mmap/row arithmetic.
++EmbeddingData loadMappedEmbedding(std::filesystem::path const& path)
++{
++    struct File
++    {
++        int fd;
++        ~File()
++        {
++            if (fd >= 0)
++            {
++                close(fd);
++            }
++        }
++    } file{open(path.c_str(), O_RDONLY | O_CLOEXEC)};
++    ELLM_CHECK(file.fd >= 0, "Cannot open mmap embedding: " + path.string());
++    struct stat status{};
++    ELLM_CHECK(fstat(file.fd, &status) == 0 && S_ISREG(status.st_mode) && status.st_size >= 8,
++        "Invalid mmap embedding file");
++    ELLM_CHECK(static_cast<uint64_t>(status.st_size) <= std::numeric_limits<size_t>::max(),
++        "Mmap embedding file exceeds address space");
++    size_t const fileSize = static_cast<size_t>(status.st_size);
++    std::array<unsigned char, 8> lengthBytes{};
++    ELLM_CHECK(pread(file.fd, lengthBytes.data(), lengthBytes.size(), 0) == 8, "Truncated safetensors length");
++    uint64_t headerSize = 0;
++    for (size_t i = 0; i < lengthBytes.size(); ++i)
++    {
++        headerSize |= static_cast<uint64_t>(lengthBytes[i]) << (8 * i);
++    }
++    constexpr size_t kMAX_HEADER_BYTES = 1024 * 1024;
++    ELLM_CHECK(headerSize > 0 && headerSize <= kMAX_HEADER_BYTES && headerSize <= fileSize - 8,
++        "Invalid safetensors header length (mmap embedding limit: 1 MiB)");
++    std::string header(headerSize, '\0');
++    ELLM_CHECK(pread(file.fd, header.data(), header.size(), 8) == static_cast<ssize_t>(header.size()),
++        "Truncated safetensors header");
++    std::vector<std::set<std::string>> keys;
++    auto rejectDuplicates = [&keys](int, nlohmann::json::parse_event_t event, nlohmann::json& value)
++    {
++        if (event == nlohmann::json::parse_event_t::object_start)
++        {
++            keys.emplace_back();
++        }
++        else if (event == nlohmann::json::parse_event_t::key)
++        {
++            ELLM_CHECK(keys.back().insert(value.get<std::string>()).second, "Duplicate safetensors key");
++        }
++        else if (event == nlohmann::json::parse_event_t::object_end)
++        {
++            keys.pop_back();
++        }
++        return true;
++    };
++    auto const metadata = nlohmann::json::parse(header, rejectDuplicates);
++    ELLM_CHECK(metadata.is_object() && metadata.contains("embedding"), "Missing safetensors embedding");
++    for (auto const& entry : metadata.items())
++    {
++        ELLM_CHECK(entry.key() == "embedding" || entry.key() == "__metadata__",
++            "Mmap embedding supports only one FP16 table (no FP8/scales)");
++    }
++    auto const& tensor = metadata.at("embedding");
++    ELLM_CHECK(tensor.at("dtype") == "F16", "Mmap embedding requires FP16 (F16), not FP8/BF16/FP32");
++    auto const& shape = tensor.at("shape");
++    auto const& offsets = tensor.at("data_offsets");
++    ELLM_CHECK(shape.is_array() && shape.size() == 2 && offsets.is_array() && offsets.size() == 2,
++        "Mmap embedding requires 2D shape and two data offsets");
++    for (auto const& dimension : shape)
++    {
++        ELLM_CHECK(dimension.is_number_unsigned() && dimension.get<uint64_t>() > 0
++                && dimension.get<uint64_t>() <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
++            "Invalid mmap embedding dimension");
++    }
++    for (auto const& offset : offsets)
++    {
++        ELLM_CHECK(offset.is_number_unsigned(), "Invalid mmap embedding offset");
++    }
++    uint64_t const rows = shape[0].get<uint64_t>();
++    uint64_t const columns = shape[1].get<uint64_t>();
++    ELLM_CHECK(columns <= std::numeric_limits<size_t>::max() / sizeof(half) / rows,
++        "Mmap embedding shape overflow");
++    size_t const tensorBytes = rows * columns * sizeof(half);
++    size_t const dataOffset = 8 + headerSize;
++    // A single-table file must cover its complete payload without holes or trailing data.
++    ELLM_CHECK(offsets[0].get<uint64_t>() == 0 && offsets[1].get<uint64_t>() == tensorBytes
++            && tensorBytes == fileSize - dataOffset,
++        "Mmap embedding offsets/shape do not match file bounds");
++    void* address = mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, file.fd, 0);
++    ELLM_CHECK(address != MAP_FAILED, "Failed to mmap embedding");
++    std::shared_ptr<void> mapping(address, [fileSize](void* pointer) { munmap(pointer, fileSize); });
++    EmbeddingData result;
++    result.mapped = std::make_shared<MmapEmbedding>();
++    result.mapped->mapping = std::move(mapping);
++    result.mapped->dataOffset = dataOffset;
++    result.mapped->vocabSize = rows;
++    result.mapped->hiddenSize = columns;
++    LOG_INFO("CPU mmap FP16 input embedding: [%ld, %ld], avoiding %.2f MiB GPU table; LM head unchanged",
++        result.mapped->vocabSize, result.mapped->hiddenSize, tensorBytes / (1024.0 * 1024.0));
++    return result;
++}
++} // namespace
++
++void EmbeddingData::lookup(rt::Tensor const& tokenIds, rt::Tensor& output, cudaStream_t stream) const
++{
++    if (!mapped)
++    {
++        kernel::embeddingLookup(tokenIds, table, scalesAsOptional(), output, stream);
++        return;
++    }
++    auto const shape = tokenIds.getShape();
++    ELLM_CHECK(tokenIds.getDataType() == nvinfer1::DataType::kINT32 && shape.getNumDims() == 2,
++        "Mmap embedding requires 2D INT32 token IDs");
++    ELLM_CHECK(output.getDeviceType() == DeviceType::kGPU && output.getDataType() == nvinfer1::DataType::kHALF
++            && output.getShape() == Coords({shape[0], shape[1], mapped->hiddenSize}),
++        "Mmap embedding requires matching FP16 GPU output");
++    // Only IDs and a bounded group of selected rows are pinned, never the mapping itself.
++    Tensor hostIds(shape, DeviceType::kCPU, nvinfer1::DataType::kINT32);
++    size_t const count = shape.volume();
++    if (tokenIds.getDeviceType() == DeviceType::kGPU)
++    {
++        CUDA_CHECK(cudaMemcpyAsync(hostIds.rawPointer(), tokenIds.rawPointer(), count * sizeof(int32_t),
++            cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    }
++    else
++    {
++        std::memcpy(hostIds.rawPointer(), tokenIds.rawPointer(), count * sizeof(int32_t));
++    }
++    auto const* ids = hostIds.dataPointer<int32_t>();
++    for (size_t i = 0; i < count; ++i)
++    {
++        ELLM_CHECK(ids[i] >= 0 && ids[i] < mapped->vocabSize, "Mmap embedding token ID out of range");
++    }
++    constexpr size_t kSTAGING_ROWS = 256;
++    Tensor staging({static_cast<int64_t>(std::min(count, kSTAGING_ROWS)), mapped->hiddenSize},
++        DeviceType::kCPU, nvinfer1::DataType::kHALF);
++    size_t const rowBytes = mapped->hiddenSize * sizeof(half);
++    auto const* source = static_cast<char const*>(mapped->mapping.get()) + mapped->dataOffset;
++    auto* destination = static_cast<char*>(output.rawPointer());
++    for (size_t start = 0; start < count; start += kSTAGING_ROWS)
++    {
++        size_t const rows = std::min(count - start, kSTAGING_ROWS);
++        for (size_t i = 0; i < rows; ++i)
++        {
++            std::memcpy(static_cast<char*>(staging.rawPointer()) + i * rowBytes,
++                source + static_cast<size_t>(ids[start + i]) * rowBytes, rowBytes);
++        }
++        CUDA_CHECK(cudaMemcpyAsync(destination + start * rowBytes, staging.rawPointer(), rows * rowBytes,
++            cudaMemcpyHostToDevice, stream));
++        // Complete H2D before overwriting/freeing staging, also when callers change streams.
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    }
++}
++
+ EmbeddingData loadEmbeddingTable(std::filesystem::path const& embeddingPath, cudaStream_t stream)
+ {
++    char const* optIn = std::getenv("EDGELLM_MMAP_EMBEDDING");
++    if (optIn != nullptr && std::string(optIn) == "1")
++    {
++        return loadMappedEmbedding(embeddingPath);
++    }
+     ELLM_CHECK(std::filesystem::exists(embeddingPath),
+         format::fmtstr("Embedding file not found: %s", embeddingPath.string().c_str()));
+ 
+diff --git a/cpp/runtime/llmRuntimeUtils.h b/cpp/runtime/llmRuntimeUtils.h
+index d182d54..01b40b5 100644
+--- a/cpp/runtime/llmRuntimeUtils.h
++++ b/cpp/runtime/llmRuntimeUtils.h
+@@ -287,10 +287,24 @@ inline constexpr int64_t kFP8EmbeddingBlockSize = 128;
+  *
+  *  The kernel functions automatically dispatch based on table.getDataType().
+  */
++//! Read-only CPU mapping of an FP16 safetensors embedding (never CUDA-registered).
++struct MmapEmbedding
++{
++    std::shared_ptr<void> mapping; //!< Owns the mmap lifetime.
++    size_t dataOffset{};           //!< Byte offset of the first embedding row.
++    int64_t vocabSize{};
++    int64_t hiddenSize{};
++};
++
+ struct EmbeddingData
+ {
+     rt::Tensor table;              //!< Embedding table [vocabSize, hiddenSize] (FP16 or FP8)
+     rt::Tensor tableScalingFactor; //!< FP32 per-group scales [vocabSize, hiddenSize/128] (only if FP8)
++    std::shared_ptr<MmapEmbedding> mapped; //!< CPU-only alternative; table stays empty.
++
++    //! Lookup text tokens into an existing GPU buffer. CPU IDs are accepted only in mmap mode.
++    //! Mmap staging copies complete before return, including on reuse/destruction.
++    void lookup(rt::Tensor const& tokenIds, rt::Tensor& output, cudaStream_t stream) const;
+ 
+     //! \brief Returns scales as OptionalInputTensor (std::nullopt when FP16, reference when FP8)
+     rt::OptionalInputTensor scalesAsOptional() const
+diff --git a/cpp/runtime/preprocess/embeddingPreprocessor.cpp b/cpp/runtime/preprocess/embeddingPreprocessor.cpp
+index 76e0185..c442ea3 100644
+--- a/cpp/runtime/preprocess/embeddingPreprocessor.cpp
++++ b/cpp/runtime/preprocess/embeddingPreprocessor.cpp
+@@ -38,6 +38,13 @@ EmbeddingPreprocessor::EmbeddingPreprocessor(EmbeddingData const& embedding, LLM
+ void EmbeddingPreprocessor::embed(Tensor const& tokenIds, OptionalInputTensor visionEmbeds,
+     OptionalInputTensor audioEmbeds, PipelineIO& io, cudaStream_t stream)
+ {
++    if (mEmbedding.mapped)
++    {
++        ELLM_CHECK(!visionEmbeds.has_value() && !audioEmbeds.has_value(),
++            "CPU mmap embedding does not support multimodal requests");
++        mEmbedding.lookup(tokenIds, io.inputsEmbeds, stream);
++        return;
++    }
+     // Use the explicit-token-id multimodal path when audio is present, or for
+     // image-only inference on audio-capable model families (Nemotron-Omni /
+     // Qwen3-Omni) — these keep <image> in-stream and identify themselves via
+diff --git a/cpp/runtime/qwen3OmniTTSRuntime.cpp b/cpp/runtime/qwen3OmniTTSRuntime.cpp
+index 65ddf06..e5eb93a 100644
+--- a/cpp/runtime/qwen3OmniTTSRuntime.cpp
++++ b/cpp/runtime/qwen3OmniTTSRuntime.cpp
+@@ -30,6 +30,7 @@
+ #include "profiling/metrics.h"
+ #include "profiling/nvtx_wrapper.h"
+ #include "profiling/timer.h"
++#include "profiling/ttsStageProfile.h"
+ #include "sampler/sampling.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -1137,30 +1138,33 @@ bool Qwen3OmniTTSRuntime::handleAudioGeneration(
+         }
+         std::vector<int32_t> const textTokenIds = mTokenizer->encode(formatted.formattedCompleteRequest);
+ 
+-        int64_t seqLen = 0;
+-        if (!prepareTalkerInput(textTokenIds, requests[b], seqLen, stream))
+         {
+-            LOG_ERROR("Input preparation failed for batch %d", b);
+-            return false;
+-        }
+-        perBatchSeqLens[b] = seqLen;
+-
+-        {
+-            TIME_STAGE(metrics::StageNames::kTALKER_PREFILL, stream);
+-            if (!executeTalkerPrefillStep(mTalkerInputEmbeds, mTalkerLogits, mTalkerHiddenStatesBuffer, stream))
++            profiling::TtsStageScope prefillProfile("tts/talker_prefill", stream);
++            int64_t seqLen = 0;
++            if (!prepareTalkerInput(textTokenIds, requests[b], seqLen, stream))
+             {
+-                LOG_ERROR("Talker prefill failed for batch %d", b);
++                LOG_ERROR("Input preparation failed for batch %d", b);
+                 return false;
+             }
+-        }
++            perBatchSeqLens[b] = seqLen;
+ 
+-        kernel::invokeTalkerLogitAdjust(mSeenCodecTokensBuf, mTalkerLogits, mTalkerConfig.talkerVocabSize - 1024,
+-            mTalkerConfig.talkerVocabSize, mTalkerConfig.codecEosId, 0, repetitionPenalty, stream);
+-        trt_edgellm::topKtopPSamplingFromLogits(
+-            mTalkerLogits, mTalkerSelectedIndices, singleSamplingParams, mSamplingWorkspace, stream);
+-        CUDA_CHECK(cudaMemcpyAsync(mHostSelectedTokenIds.rawPointer(), mTalkerSelectedIndices.rawPointer(),
+-            sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+-        CUDA_CHECK(cudaStreamSynchronize(stream));
++            {
++                TIME_STAGE(metrics::StageNames::kTALKER_PREFILL, stream);
++                if (!executeTalkerPrefillStep(mTalkerInputEmbeds, mTalkerLogits, mTalkerHiddenStatesBuffer, stream))
++                {
++                    LOG_ERROR("Talker prefill failed for batch %d", b);
++                    return false;
++                }
++            }
++
++            kernel::invokeTalkerLogitAdjust(mSeenCodecTokensBuf, mTalkerLogits, mTalkerConfig.talkerVocabSize - 1024,
++                mTalkerConfig.talkerVocabSize, mTalkerConfig.codecEosId, 0, repetitionPenalty, stream);
++            trt_edgellm::topKtopPSamplingFromLogits(
++                mTalkerLogits, mTalkerSelectedIndices, singleSamplingParams, mSamplingWorkspace, stream);
++            CUDA_CHECK(cudaMemcpyAsync(mHostSelectedTokenIds.rawPointer(), mTalkerSelectedIndices.rawPointer(),
++                sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++        }
+ 
+         states[b].codecToken = mHostSelectedTokenIds.dataPointer<int32_t>()[0];
+         states[b].rvqCodes.reserve(requests[b].maxAudioLength);
+@@ -1543,48 +1547,51 @@ bool Qwen3OmniTTSRuntime::runTalkerGenerationLoop(std::vector<PerBatchTalkerStat
+                 }
+             }
+ 
+-            // Batched Talker decode step: mResidualEmbedBuffer [BS, 1, H] → mTalkerLogits [BS, vocabSize]
+-            check::check(mResidualEmbedBuffer.reshape({activeBatchSize, 1, mTalkerConfig.talkerHiddenSize}),
+-                "Tensor reshape failed");
+-            check::check(mTalkerHiddenStatesBuffer.reshape({activeBatchSize, 1, mTalkerConfig.talkerHiddenSize}),
+-                "Tensor reshape failed");
+-
+-            if (!mTalkerLLMRunner->executeVanillaDecodingStep(mResidualEmbedBuffer, mTalkerLogits,
+-                    rt::OptionalOutputTensor{std::ref(mTalkerHiddenStatesBuffer)}, stream))
+             {
+-                LOG_ERROR("Batched Talker decoding step failed at frame %d", globalFrame);
+-                return false;
+-            }
++                profiling::TtsStageScope decodeProfile("tts/talker_decode", stream);
++                // Batched Talker decode step: mResidualEmbedBuffer [BS, 1, H] → mTalkerLogits [BS, vocabSize]
++                check::check(mResidualEmbedBuffer.reshape({activeBatchSize, 1, mTalkerConfig.talkerHiddenSize}),
++                    "Tensor reshape failed");
++                check::check(mTalkerHiddenStatesBuffer.reshape({activeBatchSize, 1, mTalkerConfig.talkerHiddenSize}),
++                    "Tensor reshape failed");
++
++                if (!mTalkerLLMRunner->executeVanillaDecodingStep(mResidualEmbedBuffer, mTalkerLogits,
++                        rt::OptionalOutputTensor{std::ref(mTalkerHiddenStatesBuffer)}, stream))
++                {
++                    LOG_ERROR("Batched Talker decoding step failed at frame %d", globalFrame);
++                    return false;
++                }
+ 
+-            // Per-batch logit adjustment (different seenTokens per batch)
+-            for (int32_t b = 0; b < activeBatchSize; ++b)
+-            {
+-                if (states[b].finished)
+-                    continue;
++                // Per-batch logit adjustment (different seenTokens per batch)
++                for (int32_t b = 0; b < activeBatchSize; ++b)
++                {
++                    if (states[b].finished)
++                        continue;
+ 
+-                // Create views into batch b's logits row
+-                rt::Tensor logitsSlice(
+-                    static_cast<float*>(mTalkerLogits.rawPointer()) + b * mTalkerConfig.talkerVocabSize,
+-                    rt::Coords{1, mTalkerConfig.talkerVocabSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
++                    // Create views into batch b's logits row
++                    rt::Tensor logitsSlice(
++                        static_cast<float*>(mTalkerLogits.rawPointer()) + b * mTalkerConfig.talkerVocabSize,
++                        rt::Coords{1, mTalkerConfig.talkerVocabSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kFLOAT);
+ 
+-                // Per-batch seenTokens buffer
+-                rt::Tensor seenBufSlice(
+-                    mSeenCodecTokensBuf.dataPointer<int32_t>() + b * mTalkerLLMConfig.maxKVCacheCapacity,
+-                    rt::Coords{mTalkerLLMConfig.maxKVCacheCapacity}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
++                    // Per-batch seenTokens buffer
++                    rt::Tensor seenBufSlice(
++                        mSeenCodecTokensBuf.dataPointer<int32_t>() + b * mTalkerLLMConfig.maxKVCacheCapacity,
++                        rt::Coords{mTalkerLLMConfig.maxKVCacheCapacity}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
+ 
+-                kernel::invokeTalkerLogitAdjust(seenBufSlice, logitsSlice, mTalkerConfig.talkerVocabSize - 1024,
+-                    mTalkerConfig.talkerVocabSize, codecEosId, states[b].numSeenTokens, repetitionPenalty, stream);
+-            }
++                    kernel::invokeTalkerLogitAdjust(seenBufSlice, logitsSlice, mTalkerConfig.talkerVocabSize - 1024,
++                        mTalkerConfig.talkerVocabSize, codecEosId, states[b].numSeenTokens, repetitionPenalty, stream);
++                }
+ 
+-            // Batched sampling
+-            check::check(
+-                mTalkerLogits.reshape({activeBatchSize, mTalkerConfig.talkerVocabSize}), "Tensor reshape failed");
+-            check::check(mTalkerSelectedIndices.reshape({activeBatchSize, 1}), "Tensor reshape failed");
+-            trt_edgellm::topKtopPSamplingFromLogits(mTalkerLogits, mTalkerSelectedIndices, talkerSamplingParams,
+-                mSamplingWorkspace, stream, 42, static_cast<uint64_t>(globalFrame + 1));
+-            CUDA_CHECK(cudaMemcpyAsync(mHostSelectedTokenIds.rawPointer(), mTalkerSelectedIndices.rawPointer(),
+-                activeBatchSize * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+-            CUDA_CHECK(cudaStreamSynchronize(stream));
++                // Batched sampling
++                check::check(
++                    mTalkerLogits.reshape({activeBatchSize, mTalkerConfig.talkerVocabSize}), "Tensor reshape failed");
++                check::check(mTalkerSelectedIndices.reshape({activeBatchSize, 1}), "Tensor reshape failed");
++                trt_edgellm::topKtopPSamplingFromLogits(mTalkerLogits, mTalkerSelectedIndices, talkerSamplingParams,
++                    mSamplingWorkspace, stream, 42, static_cast<uint64_t>(globalFrame + 1));
++                CUDA_CHECK(cudaMemcpyAsync(mHostSelectedTokenIds.rawPointer(), mTalkerSelectedIndices.rawPointer(),
++                    activeBatchSize * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++                CUDA_CHECK(cudaStreamSynchronize(stream));
++            }
+ 
+             // Per-batch: update state, check EOS
+             int32_t* hostTokens = mHostSelectedTokenIds.dataPointer<int32_t>();
+@@ -1739,6 +1746,7 @@ bool Qwen3OmniTTSRuntime::runCodePredictorGenerationForFrame(int32_t codecToken,
+     SamplingParams const& samplingParams, std::vector<int32_t>& outputCodes, cudaStream_t stream)
+ {
+     NVTX_SCOPED_RANGE(nvtx_range, "TalkerRunner::runCodePredictorGenerationForFrame", nvtx_colors::ORANGE);
++    profiling::TtsStageScope stageProfile("tts/code_predictor", stream);
+ 
+     // Original model logic:
+     // - codes: code_0 (from Talker) + code_1..code_N (from CodePredictor) = mNumCodesPerFrame codes
+diff --git a/examples/omni/qwen3_tts_streaming_worker.cpp b/examples/omni/qwen3_tts_streaming_worker.cpp
+index f6f7ed8..a16d631 100644
+--- a/examples/omni/qwen3_tts_streaming_worker.cpp
++++ b/examples/omni/qwen3_tts_streaming_worker.cpp
+@@ -45,6 +45,7 @@
+ #include "common/logger.h"
+ #include "common/trtUtils.h"
+ #include "multimodal/code2WavRunner.h"
++#include "profiling/ttsStageProfile.h"
+ #include "runtime/llmRuntimeUtils.h"
+ #include "runtime/qwen3OmniTTSRuntime.h"
+ #include "runtime/slotPool.h"
+@@ -243,12 +244,12 @@ std::string base64Encode(uint8_t const* data, size_t len)
+     return out;
+ }
+ 
+-std::vector<int16_t> floatToPcm16(std::vector<float> const& samples)
++std::vector<int16_t> floatToPcm16(std::vector<float> const& samples, float gain)
+ {
+     std::vector<int16_t> pcm(samples.size());
+     for (size_t i = 0; i < samples.size(); ++i)
+     {
+-        float const clipped = std::clamp(samples[i], -1.0f, 1.0f);
++        float const clipped = std::clamp(samples[i] * gain, -1.0f, 1.0f);
+         pcm[i] = static_cast<int16_t>(std::lrint(clipped * 32767.0f));
+     }
+     return pcm;
+@@ -496,12 +497,28 @@ void processRequest(TtsSlot& slot, Json const& item, bool useStateful, bool useA
+ 
+     try
+     {
++        bool const profileStages = item.value("profile_stages", false);
++        if (profileStages && (gMaxSlots != 1 || useAsyncVocode))
++        {
++            throw std::runtime_error("Stage profiling requires one slot and synchronous vocoding");
++        }
++        std::string const profileRequestName = "tts/request/" + requestId;
++        profiling::TtsRequestProfile stageProfile(profileStages, profileRequestName.c_str());
+         auto request = buildRequest(item);
+         int32_t const firstChunkFrames = std::max(1, item.value("first_chunk_frames", 8));
+         int32_t const subsequentChunkFrames = std::max(0, item.value("chunk_frames", 10));
+         bool const streaming = item.value("stream", true);
+         std::string const chunkFormat = item.value("chunk_format", "pcm_s16le");
+         std::string const chunkTransport = item.value("chunk_transport", "base64");
++        int32_t const contextFrames
++            = item.value("vocoder_context_frames", code2wavRunner->getConfig().leftContextSize);
++        bool const returnCodecFrames = item.value("return_codec_frames", false);
++        float const outputGain = item.value("output_gain", 1.0f);
++        if (!std::isfinite(outputGain) || outputGain <= 0.0f || outputGain > 1.0f)
++        {
++            throw std::runtime_error("output_gain must be finite and in (0, 1]");
++        }
++        std::vector<std::vector<int32_t>> vocoderHistory;
+ 
+         // Vocode lambda — uses THIS slot's code2wav. useStateful is not used at
+         // N>=1 in the slot-pool path (per-slot stateless vocoder avoids the
+@@ -509,13 +526,31 @@ void processRequest(TtsSlot& slot, Json const& item, bool useStateful, bool useA
+         // for the emitted `ready` metadata only.
+         auto runVocode = [&](std::vector<std::vector<int32_t>> const& chunkRvqCodes,
+                               bool /*isFinal*/, cudaStream_t s, std::vector<float>& samplesOut) -> bool {
++            profiling::TtsStageScope vocoderProfile("tts/code2wav", s);
+             rt::audioUtils::AudioData audioOutput;
+-            auto const transposed = transposeFrames(chunkRvqCodes);
++            // A stateless decoder still needs prior codec frames for its causal convolutions and attention.
++            vocoderHistory.insert(vocoderHistory.end(), chunkRvqCodes.begin(), chunkRvqCodes.end());
++            size_t const retainedContext = contextFrames < 0 ? vocoderHistory.size() - chunkRvqCodes.size()
++                : std::min(static_cast<size_t>(contextFrames), vocoderHistory.size() - chunkRvqCodes.size());
++            size_t const windowStart = vocoderHistory.size() - chunkRvqCodes.size() - retainedContext;
++            std::vector<std::vector<int32_t>> const window(
++                vocoderHistory.begin() + windowStart, vocoderHistory.end());
++            auto const transposed = transposeFrames(window);
+             if (!code2wavRunner->generateWaveform(transposed, audioOutput, s))
+             {
+                 return false;
+             }
+             samplesOut = audioToFloatSamples(audioOutput);
++            size_t const contextSamples = retainedContext * code2wavRunner->getConfig().upsampleRate;
++            if (samplesOut.size() < contextSamples)
++            {
++                throw std::runtime_error("Vocoder output is shorter than the retained context");
++            }
++            samplesOut.erase(samplesOut.begin(), samplesOut.begin() + contextSamples);
++            if (contextFrames >= 0 && vocoderHistory.size() > static_cast<size_t>(contextFrames))
++            {
++                vocoderHistory.erase(vocoderHistory.begin(), vocoderHistory.end() - contextFrames);
++            }
+             return true;
+         };
+ 
+@@ -539,7 +574,7 @@ void processRequest(TtsSlot& slot, Json const& item, bool useStateful, bool useA
+             int64_t const c2wMs
+                 = std::chrono::duration_cast<std::chrono::milliseconds>(c2wEnd - c2wStart).count();
+ 
+-            std::vector<int16_t> const pcm = floatToPcm16(samples);
++            std::vector<int16_t> const pcm = floatToPcm16(samples, outputGain);
+             std::string const b64 = base64Encode(
+                 reinterpret_cast<uint8_t const*>(pcm.data()), pcm.size() * sizeof(int16_t));
+ 
+@@ -565,6 +600,10 @@ void processRequest(TtsSlot& slot, Json const& item, bool useStateful, bool useA
+                 {"elapsed_ms", elapsedMs},
+                 {"audio_b64", b64},
+             };
++            if (returnCodecFrames)
++            {
++                evt["codec_frames"] = chunkRvqCodes;
++            }
+             emitEvent(std::move(evt));
+         };
+ 
+@@ -667,17 +706,28 @@ void processRequest(TtsSlot& slot, Json const& item, bool useStateful, bool useA
+         }
+         else
+         {
+-            int64_t const totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+-                std::chrono::steady_clock::now() - requestStart)
+-                                        .count();
++            double const totalMs = std::chrono::duration<double, std::milli>(
++                std::chrono::steady_clock::now() - requestStart).count();
+             int32_t const totalFrames
+                 = response.numFramesPerSample.empty() ? 0 : response.numFramesPerSample[0];
+-            emitEvent(Json{{"event", "done"}, {"ok", true},
++            Json done{{"event", "done"}, {"ok", true},
+                 {"request_id", requestId}, {"id", requestId},
+                 {"chunks_emitted", chunkIndex},
+                 {"total_frames", totalFrames},
+                 {"sample_rate", gSampleRate},
+-                {"elapsed_ms", totalMs}});
++                {"elapsed_ms", totalMs}};
++            if (profileStages)
++            {
++                Json stages = Json::object();
++                for (auto const& [name, totals] : stageProfile.collect())
++                {
++                    stages[name] = Json{{"calls", totals.calls}, {"wall_ms", totals.wallMs},
++                        {"cuda_interval_ms", totals.cudaIntervalMs}};
++                }
++                done["stage_timings"] = stages;
++                stageProfile.finish();
++            }
++            emitEvent(std::move(done));
+         }
+     }
+     catch (std::exception const& e)
+diff --git a/experimental/pybind/edgellm_pybind.cpp b/experimental/pybind/edgellm_pybind.cpp
+index ce79f42..5c5430f 100644
+--- a/experimental/pybind/edgellm_pybind.cpp
++++ b/experimental/pybind/edgellm_pybind.cpp
+@@ -162,8 +162,9 @@ public:
+ 
+ private:
+     CudaStreamWrapper mStream;
+-    std::unique_ptr<LLMInferenceRuntime> mRuntime;
+     std::unique_ptr<void, DlDeleter> mPluginHandle;
++    // Destroy the runtime before unloading the plugins its engines depend on.
++    std::unique_ptr<LLMInferenceRuntime> mRuntime;
+ };
+ 
+ imageUtils::ImageData loadImageFromPath(std::string const& path)
+diff --git a/tensorrt_edgellm/config.py b/tensorrt_edgellm/config.py
+index cfde4e8..d005c63 100644
+--- a/tensorrt_edgellm/config.py
++++ b/tensorrt_edgellm/config.py
+@@ -1,4 +1,4 @@
+-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: Apache-2.0
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+diff --git a/tensorrt_edgellm/models/default/modeling_default.py b/tensorrt_edgellm/models/default/modeling_default.py
+index 2db773b..7b9d02c 100644
+--- a/tensorrt_edgellm/models/default/modeling_default.py
++++ b/tensorrt_edgellm/models/default/modeling_default.py
+@@ -1,4 +1,4 @@
+-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: Apache-2.0
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+diff --git a/unittests/safetensorsUtilsTests.cpp b/unittests/safetensorsUtilsTests.cpp
+index 8bf5de5..a6f4775 100644
+--- a/unittests/safetensorsUtilsTests.cpp
++++ b/unittests/safetensorsUtilsTests.cpp
+@@ -17,6 +17,10 @@
+ 
+ #include "common/checkMacros.h"
+ #include "common/safetensorsUtils.h"
++#include "runtime/llmRuntimeUtils.h"
++#include <cstdlib>
++#include <fstream>
++#include <unistd.h>
+ #include "testUtils.h"
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+@@ -28,6 +32,131 @@
+ 
+ using namespace trt_edgellm;
+ 
++namespace
++{
++//! Restore opt-in and remove the private temporary fixture even after assertion failures.
++struct MmapFixture
++{
++    std::filesystem::path path;
++    std::optional<std::string> previous;
++    MmapFixture()
++    {
++        char name[] = "/tmp/edgellm-mmap-test-XXXXXX";
++        int const fd = mkstemp(name);
++        if (fd < 0)
++        {
++            throw std::runtime_error("Cannot create mmap test fixture");
++        }
++        close(fd);
++        path = name;
++        if (char const* value = std::getenv("EDGELLM_MMAP_EMBEDDING"))
++        {
++            previous = value;
++        }
++        setenv("EDGELLM_MMAP_EMBEDDING", "1", 1);
++    }
++    ~MmapFixture()
++    {
++        if (previous)
++        {
++            setenv("EDGELLM_MMAP_EMBEDDING", previous->c_str(), 1);
++        }
++        else
++        {
++            unsetenv("EDGELLM_MMAP_EMBEDDING");
++        }
++        std::error_code error;
++        std::filesystem::remove(path, error);
++    }
++    void write(std::string const& header, size_t payloadSize = 24)
++    {
++        std::ofstream file(path, std::ios::binary | std::ios::trunc);
++        uint64_t const length = header.size();
++        for (size_t i = 0; i < 8; ++i)
++        {
++            file.put(static_cast<char>((length >> (8 * i)) & 255));
++        }
++        file.write(header.data(), header.size());
++        std::vector<char> payload(payloadSize);
++        for (size_t i = 0; i < payloadSize; ++i)
++        {
++            payload[i] = static_cast<char>(i);
++        }
++        file.write(payload.data(), payload.size());
++    }
++};
++} // namespace
++
++TEST(MmapEmbeddingTest, RejectMalformedHeaders)
++{
++    MmapFixture fixture;
++    std::vector<std::string> const invalid = {
++        "{}", "not json",
++        R"({"embedding":{"dtype":"F8_E4M3","shape":[3,4],"data_offsets":[0,12]}})",
++        R"({"embedding":{"dtype":"F16","shape":[-1,4],"data_offsets":[0,24]}})",
++        R"({"embedding":{"dtype":"F16","shape":[3,4],"data_offsets":[1,25]}})",
++        R"({"embedding":{"dtype":"F16","shape":[3,4],"data_offsets":[0,26]}})",
++        R"({"embedding":{"dtype":"F16","shape":[2147483648,4],"data_offsets":[0,24]}})",
++        R"({"embedding":{"dtype":"F16","dtype":"F16","shape":[3,4],"data_offsets":[0,24]}})",
++        R"({"embedding":{"dtype":"F16","shape":[3,4],"data_offsets":[0,24]},"extra":{}})"};
++    for (auto const& header : invalid)
++    {
++        fixture.write(header);
++        EXPECT_ANY_THROW(rt::loadEmbeddingTable(fixture.path, nullptr));
++    }
++    std::ofstream(fixture.path, std::ios::trunc).put('x');
++    EXPECT_ANY_THROW(rt::loadEmbeddingTable(fixture.path, nullptr));
++    fixture.write(std::string(1024 * 1024 + 1, ' '));
++    EXPECT_ANY_THROW(rt::loadEmbeddingTable(fixture.path, nullptr));
++    fixture.write(R"({"embedding":{"dtype":"F16","shape":[3,4],"data_offsets":[0,24]}})", 23);
++    EXPECT_ANY_THROW(rt::loadEmbeddingTable(fixture.path, nullptr));
++}
++
++TEST(MmapEmbeddingTest, ExactRowsChunkingAndLifetime)
++{
++    MmapFixture fixture;
++    fixture.write(R"({"embedding":{"dtype":"F16","shape":[3,4],"data_offsets":[0,24]}})");
++    auto embedding = rt::loadEmbeddingTable(fixture.path, nullptr);
++    ASSERT_TRUE(embedding.mapped);
++    EXPECT_EQ(embedding.table.getShape().volume(), 0);
++    // Mapping remains valid after fd closure, unlink, and moving its owning EmbeddingData.
++    std::filesystem::remove(fixture.path);
++    auto moved = std::move(embedding);
++    rt::Tensor ids({2, 257}, rt::DeviceType::kCPU, nvinfer1::DataType::kINT32);
++    for (int i = 0; i < 514; ++i)
++    {
++        ids.dataPointer<int32_t>()[i] = i % 3;
++    }
++    rt::Tensor gpuIds({2, 257}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT32);
++    rt::Tensor output({2, 257, 4}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF);
++    std::vector<unsigned char> actual(514 * 8);
++    cudaStream_t stream;
++    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
++    for (int round = 0; round < 2; ++round)
++    {
++        if (round == 0)
++        {
++            moved.lookup(ids, output, stream);
++        }
++        else
++        {
++            CUDA_CHECK(cudaMemcpyAsync(gpuIds.rawPointer(), ids.rawPointer(), 514 * sizeof(int32_t),
++                cudaMemcpyHostToDevice, stream));
++            moved.lookup(gpuIds, output, stream);
++        }
++        CUDA_CHECK(cudaMemcpy(actual.data(), output.rawPointer(), actual.size(), cudaMemcpyDeviceToHost));
++        for (size_t i = 0; i < actual.size(); ++i)
++        {
++            EXPECT_EQ(actual[i], (i / 8 % 3) * 8 + i % 8);
++        }
++    }
++    ids.dataPointer<int32_t>()[0] = -1;
++    EXPECT_ANY_THROW(moved.lookup(ids, output, stream));
++    ids.dataPointer<int32_t>()[0] = 3;
++    EXPECT_ANY_THROW(moved.lookup(ids, output, stream));
++    CUDA_CHECK(cudaStreamDestroy(stream));
++}
++
+ TEST(SafetensorsUtilsTest, FloatTensors)
+ {
+     cudaStream_t stream = nullptr;
+diff --git a/cpp/runtime/streaming.cpp b/cpp/runtime/streaming.cpp
+index cc4bcae..7ba1dc7 100644
+--- a/cpp/runtime/streaming.cpp
++++ b/cpp/runtime/streaming.cpp
+@@ -44,7 +44,13 @@ std::shared_ptr<StreamChannel> StreamChannel::create()
+ void StreamChannel::push(StreamChunk chunk)
+ {
+     {
+-        std::lock_guard<std::mutex> lk(mMutex);
++        std::unique_lock<std::mutex> lk(mMutex);
++        constexpr size_t kMAX_PENDING_CHUNKS = 32;
++        mCv.wait(lk, [&] { return mPending.size() < kMAX_PENDING_CHUNKS || isCancelled(); });
++        if (isCancelled())
++        {
++            return;
++        }
+         mPending.push_back(std::move(chunk));
+     }
+     mCv.notify_one();
+@@ -131,6 +137,7 @@ std::optional<StreamChunk> StreamChannel::tryPop()
+     }
+     StreamChunk out = std::move(mPending.front());
+     mPending.pop_front();
++    mCv.notify_all();
+     return out;
+ }
+ 
+@@ -150,6 +157,7 @@ std::optional<StreamChunk> StreamChannel::waitPop(std::chrono::milliseconds time
+     }
+     StreamChunk out = std::move(mPending.front());
+     mPending.pop_front();
++    mCv.notify_all();
+     return out;
+ }
+ 
+diff --git a/cpp/runtime/streaming.h b/cpp/runtime/streaming.h
+index af6da41..4e4da82 100644
+--- a/cpp/runtime/streaming.h
++++ b/cpp/runtime/streaming.h
+@@ -244,6 +244,7 @@ void StreamChannel::consume(Handler&& handler, std::chrono::milliseconds poll)
+         {
+             StreamChunk chunk = std::move(mPending.front());
+             mPending.pop_front();
++            mCv.notify_all();
+             lk.unlock();
+             std::forward<Handler>(handler)(std::move(chunk));
+             lk.lock();

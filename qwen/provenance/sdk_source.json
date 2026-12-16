@@ -1,0 +1,14 @@
+{
+  "remote": "https://github.com/suharvest/TensorRT-Edge-LLM.git",
+  "base_commit": "873ca223a844509f93ec081095d98db2de57c470",
+  "submodules": [
+    "f71a0342a464b8580ac8573e4349086a631c3992 3rdParty/NVTX (f71a034)",
+    " 7917641ff965959afae189afb5f052524395525c 3rdParty/googletest (7917641)",
+    " 22db828de4e24818599931dca17e0f111e1e895f 3rdParty/nlohmannJson (22db828)"
+  ],
+  "patch": "sdk_dirty.patch",
+  "extra_source_files": [
+    "cpp/profiling/ttsStageProfile.h"
+  ],
+  "instructions": "Use a separate SDK checkout at base_commit, initialize submodules, apply sdk_dirty.patch once, then overlay sdk_extra/. Set EDGELLM_SDK_DIR to that checkout. Review redistribution licenses before publication."
+}
