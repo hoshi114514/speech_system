@@ -12,7 +12,11 @@ if [[ "${1:-}" == --overwrite ]]; then
     shift
 fi
 [[ "$#" -eq 0 ]] || { printf '%s\n' 'Usage: build_engine.sh [--overwrite]' >&2; exit 1; }
-BUILDER="$EDGELLM_BUILD_DIR/examples/llm/llm_build"
+if [[ "${QWEN_RUNTIME_BACKEND:-owned}" == owned ]]; then
+    BUILDER="${QWEN_SDK_BUILD_DIR:-$ROOT/build/pristine-libs}/examples/llm/llm_build"
+else
+    BUILDER="$EDGELLM_BUILD_DIR/examples/llm/llm_build"
+fi
 [[ -x "$BUILDER" ]] || { printf '%s\n' 'Run ./build_runtime.sh first.' >&2; exit 1; }
 ENGINE_DIR="${EDGELLM_MODEL_DIR:-$ROOT/engines/orin}"
 if [[ -e "$ENGINE_DIR" && "$OVERWRITE" != 1 ]]; then

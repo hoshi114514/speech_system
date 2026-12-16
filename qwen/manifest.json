@@ -1,15 +1,20 @@
 {
-  "scope": "application source and SDK patch only; excludes models, engines and full SDK",
+  "scope": "application source and pinned pristine SDK provenance; excludes models, engines and full SDK",
   "files": [
     {
       "path": "README.md",
-      "bytes": 9892,
-      "sha256": "2d8e1fff31f11e7a87234d71cc2734695d3cfe500ac987623d5406e8f04bd12f"
+      "bytes": 11345,
+      "sha256": "914d5d5eebcc3323db5ddacf4e7544c764daee26735d62304b38ee3c1765a71c"
     },
     {
       "path": "build_engine.sh",
-      "bytes": 1276,
-      "sha256": "ee608d9e5bd3b85f4ec0e7d8342d742be8b607256a31fde00229dd328a42c513"
+      "bytes": 1431,
+      "sha256": "320ed8635549c589296a2d32ecb185befb9e03ca0b9c2fb61737a4c76a69508e"
+    },
+    {
+      "path": "build_owned_runtime.sh",
+      "bytes": 1835,
+      "sha256": "a76653051517b2a119a5c350ca88cd52caa67c1d8681f12b4570226ad122d083"
     },
     {
       "path": "build_runtime.sh",
@@ -18,13 +23,13 @@
     },
     {
       "path": "edge_llm.py",
-      "bytes": 8874,
-      "sha256": "df9cdaeecd82fcce94b1551ba73a746f4b692fd24b24d935dd4b69ff336da21f"
+      "bytes": 9436,
+      "sha256": "3d266795e05cd681fea9ee9e47564a4b7fa34a1e39a7c3196690ecb52995e955"
     },
     {
       "path": "env.sh",
-      "bytes": 823,
-      "sha256": "1bade0f83d4f5c8e48b43235d1bc31cdefcbb05e15137dc938a1595b99671d45"
+      "bytes": 1123,
+      "sha256": "ce9d3c6a85a393e08a8699adfac42ef67a3681c0ca64c88281c864b977ef67b1"
     },
     {
       "path": "example_chat.py",
@@ -42,19 +47,14 @@
       "sha256": "18728294e7672b963a72e0d76371f70f7e1bb4072d98e99776351725e2db2446"
     },
     {
-      "path": "provenance/sdk_dirty.patch",
-      "bytes": 42596,
-      "sha256": "0cde54a7785073ebcabc1aee9867160d9643481edc937587b2e6eddaf023ea58"
-    },
-    {
-      "path": "provenance/sdk_extra/cpp/profiling/ttsStageProfile.h",
-      "bytes": 5007,
-      "sha256": "71a487fb5260d5026d5bd829e0753e231b7c3d0e411b6baa011562291b49a089"
+      "path": "provenance/owned_runtime_validation.json",
+      "bytes": 1242,
+      "sha256": "32e698871c9feb538bdfca0637ba04c64065573fef34e74b9e2c0841ead4df42"
     },
     {
       "path": "provenance/sdk_source.json",
-      "bytes": 713,
-      "sha256": "976cef31915d7404bf23889db66fab5a7589efa1305a8302cb06d0a8c93a0cc0"
+      "bytes": 1312,
+      "sha256": "aa979f7a2a418fbdf9699b2f59ceae5a65e75c97dc26c2b70ba625b7f7447eca"
     },
     {
       "path": "requirements-ws.txt",
@@ -72,9 +72,69 @@
       "sha256": "4eb1605b4efb4ab5b2f930734df0ed2dd790b17609e2f77faddfed4c24f45961"
     },
     {
+      "path": "runtime/CMakeLists.txt",
+      "bytes": 2331,
+      "sha256": "90c6aa9b6d8cd95a4d5e7f6f37ea5202581328f1bf5f3b447cdd323a3af5825e"
+    },
+    {
+      "path": "runtime/exports.map",
+      "bytes": 45,
+      "sha256": "472590001392d57a72775d68797ca2421513ab0ce2fa2e99470998e82e25d901"
+    },
+    {
+      "path": "runtime/include/runtime/llmInferenceRuntime.h",
+      "bytes": 17082,
+      "sha256": "7d02ac6a84389d74dcc793d480537d251c2c5657047ab77ad2fad5fc4e18b63a"
+    },
+    {
+      "path": "runtime/include/runtime/llmRuntimeUtils.h",
+      "bytes": 16149,
+      "sha256": "afafb033ef6c310741111939140c5fbf31cd6936a83b525c90c2048929788448"
+    },
+    {
+      "path": "runtime/include/runtime/streaming.h",
+      "bytes": 13164,
+      "sha256": "e57efe3631792d7ef6f33d81adde94b0e664c8bdcfaff81489b3569abaf239ba"
+    },
+    {
+      "path": "runtime/src/qwenBinding.cpp",
+      "bytes": 18202,
+      "sha256": "da8d1088780a1bab41045926392631adf1d65426a08847eccd266fa100b1f226"
+    },
+    {
+      "path": "runtime/src/runtime/decoding/vanillaDecoder.cpp",
+      "bytes": 6956,
+      "sha256": "ce52f311afc89c61ada417ad8945cb76b4f5c41de6fbc8fe729322e4cb8a7b35"
+    },
+    {
+      "path": "runtime/src/runtime/llmInferenceRuntime.cpp",
+      "bytes": 78843,
+      "sha256": "6eef4b2b16ab906b3dc6f88f226b0ec2d141c400cc59a77daa206599310bf153"
+    },
+    {
+      "path": "runtime/src/runtime/llmRuntimeUtils.cpp",
+      "bytes": 27369,
+      "sha256": "1355e7424ee7532f928b9009244edf7890d39be5bc0593a9745466ddc12d89bb"
+    },
+    {
+      "path": "runtime/src/runtime/preprocess/embeddingPreprocessor.cpp",
+      "bytes": 6580,
+      "sha256": "f1433584de348b0d4465d1379723bbad98050a203fe8d1e2e04f90e46a9b38b3"
+    },
+    {
+      "path": "runtime/src/runtime/streaming.cpp",
+      "bytes": 14990,
+      "sha256": "940bc72bdaa382d833e3d9ff9a12a27f48333ddcb9c5d77f645640e7eae19955"
+    },
+    {
       "path": "test_ws_bridge.py",
       "bytes": 8253,
       "sha256": "17c4ad75e64660b7fd757dba4189d6fa984285a6bfbb4097f04f852350c5eabe"
+    },
+    {
+      "path": "tools/test_owned_runtime.py",
+      "bytes": 2685,
+      "sha256": "92845dc6ad8bb69a09e24e37aae7a3029809c3dbedc728df1386ea72ca63df06"
     },
     {
       "path": "tools/verify_package.py",

@@ -1,6 +1,26 @@
 # 原生持久化 CosyVoice WebSocket 服务
 
-正式目录：`runtime/native_cosyvoice`。在线 Python 仅负责 WebSocket / JSON / PCM 文件转发，不导入 Torch；LLM 与声学分别由持久 C++ worker 持有。未接入 Qwen，也不播放声音。
+正式目录：`cosyvoice/`。在线 Python 仅负责 WebSocket / JSON / PCM 文件转发，不导入 Torch；LLM 与声学分别由持久 C++ worker 持有。未接入 Qwen，也不播放声音。
+
+## 仓库与模型分离
+
+Git 仓库只保存 `cosyvoice/` 的源代码、配置模板和工具。模型、TensorRT engine、tokenizer、aux、固定参考音色均放在仓库外的 `models/cosyvoice/`，由 `config/runtime.json` 中的模型路径指向。模型目录被 `.gitignore` 忽略，不随代码提交。
+
+预期模型目录结构：
+
+```text
+models/cosyvoice/
+├── cosyvoice_edge_aux.bin
+├── cosyvoice_edge_aux.json
+├── trt/flow.encoder.bf16.engine
+├── trt/meanflow.estimator.bf16.engine
+└── native/
+    ├── reference/voice.{bin,json}
+    ├── edge/{llm.engine,config.json,tokenizer.json,merges.txt,vocab.json,tokenizer_config.json}
+    └── hift/hift_cached_fp32.engine
+```
+
+模型包必须与配置文件中的相对路径一致。`resources.json` 应保存文件尺寸和 SHA256，便于检查传输完整性。当前 engine 是工作站 4090 产物，Jetson 必须使用目标机编译的可用 engine，不能直接复制工作站 engine 使用。
 
 ## 文件布局
 

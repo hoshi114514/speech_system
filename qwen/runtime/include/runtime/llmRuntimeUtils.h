@@ -1,0 +1,360 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include "action/alpamayo1RunnerUtils.h"
+#include "common/tensor.h"
+#include "runtime/audioUtils.h"
+#include "runtime/imageUtils.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace trt_edgellm
+{
+namespace rt
+{
+
+/*!
+ * @brief Message with role and contents
+ */
+struct Message
+{
+    struct MessageContent
+    {
+        std::string type;    //!< Content type (text, image, trajectory)
+        std::string content; //!< Text content when content type is text. Image data will be stored in corresponding
+                             //!< imageBuffers. For type "trajectory", data is stored in Request::pastTrajectory.
+    };
+    std::string role;                     //!< Message role (system, user, assistant)
+    std::vector<MessageContent> contents; //!< Contents of the message
+};
+
+// Streaming types (StreamChannel, StreamChunk, SlotStreamState, FinishReason,
+// StreamChannelFinalizer, and the four streaming free functions) live in
+// `runtime/streaming.h`. LLMGenerationRequest::streamChannels holds a vector
+// of shared_ptr<StreamChannel>, which only needs a forward declaration here —
+// consumers that actually manipulate channels include `runtime/streaming.h`.
+class StreamChannel;
+
+// Forward-declared as an opaque enum (underlying type fixed in streaming.h
+// via `: uint8_t`) so LLMGenerationResponse::finishReasons can carry per-slot
+// reasons; consumers that inspect the enum values include `runtime/streaming.h`.
+enum class FinishReason : uint8_t;
+
+/*! \brief Per-token callback info delivered during Thinker decode */
+struct TokenCallbackInfo
+{
+    int32_t tokenId;        //!< Sampled token ID
+    int32_t batchIdx;       //!< Batch index (0-based)
+    int32_t generationStep; //!< Decode iteration (0-based)
+    bool isFinished;        //!< True when this batch element hit EOS
+};
+
+/*! \brief Per-token callback type for streaming Thinker output.
+ *  Invoked inside the decode loop after cudaStreamSynchronize. */
+using TokenCallback = std::function<void(TokenCallbackInfo const&)>;
+
+/*! \brief LLM Generation Request structure
+ */
+struct LLMGenerationRequest
+{
+    //! \cond INTERNAL
+    /*!
+     * @brief Formatted request structure containing chat template output
+     */
+    struct FormattedRequest
+    {
+        std::string formattedSystemPrompt;    //!< Formatted prefix system prompt that can be used for KVCache saving.
+        std::string formattedCompleteRequest; //!< Formatted complete request (including prefix system prompt)
+    };
+
+    /*! \brief Request structure containing structured messages
+     */
+    struct Request
+    {
+        std::vector<Message> messages; //!< Structured messages (required - use chat template format)
+        std::vector<rt::imageUtils::ImageData> imageBuffers; //!< Optional image data for multimodal inputs
+        std::vector<rt::audioUtils::AudioData> audioBuffers; //!< Optional audio data for multimodal inputs (Qwen3-Omni)
+        std::optional<std::vector<PastTrajectoryPoint>>
+            pastTrajectory; //!< Optional past trajectory for Alpamayo (e.g. ego x,y,z history)
+
+        //! Stop strings; generation halts on the earliest match and trims it from output.
+        std::vector<std::string> stopStrings;
+
+        mutable FormattedRequest formatted; //!< Formatted request (populated by tokenizer or user-provided)
+    };
+    //! \endcond
+    std::vector<Request> requests; //!< Vector of requests for a batch
+    mutable std::vector<FormattedRequest>
+        formattedRequests;           //!< Formatted requests (mutable to allow runtime modification)
+    float temperature;               //!< Temperature parameter for sampling
+    float topP;                      //!< Top-p (nucleus) sampling parameter
+    int64_t topK;                    //!< Top-k sampling parameter
+    int64_t maxGenerateLength;       //!< Max length of the generated tokens
+    std::string loraWeightsName{""}; //!< Name of the LoRA weights. Default to empty string for no LoRA weights
+
+    // Whether to save system prompt KV cache of this request to be used by later requests
+    bool saveSystemPromptKVCache{false};
+    // Whether to apply chat template formatting. If false, raw messages will be concatenated without special tokens
+    bool applyChatTemplate{true};
+    // Whether to add generation prompt (e.g., assistant header) at the end. Only effective when
+    // applyChatTemplate=true..
+    bool addGenerationPrompt{true};
+    // Whether to enable thinking mode for models that support it. Default is disabled.
+    bool enableThinking{false};
+    // Always disable speculative decoding for this request even if Eagle Draft engine is loaded.
+    bool disableSpecDecode{false};
+
+    //! Per-slot streaming channels. Size 0 disables streaming globally.
+    //! When non-empty the size must equal `requests.size()` and individual entries may be null
+    //! to opt out on a per-slot basis. Channels must not already be finished or concurrently
+    //! attached to another in-flight request.
+    std::vector<std::shared_ptr<StreamChannel>> streamChannels;
+
+    // Audio generation flag (Qwen3-Omni Talker)
+    bool generateAudio{false};
+    //!< Whether to enable hidden states capture for Talker pipeline
+
+    int32_t acceptHiddenLayer{0};
+    //!< Hidden layer index for Talker (from talker_config.accept_hidden_layer)
+
+    //! Optional per-token callback invoked after each decode step.
+    //! Called after cudaStreamSynchronize inside the decode loop.
+    //! When nullopt (default), zero overhead — no callback is invoked.
+    std::optional<TokenCallback> onTokenGenerated;
+};
+
+/*! \brief LLM Generation Response structure
+ */
+struct LLMGenerationResponse
+{
+    std::vector<std::vector<int32_t>> outputIds; //!< Generated token IDs for each request in the batch
+    std::vector<std::string> outputTexts;        //!< Generated text strings for each request in the batch
+    //!< Future trajectory waypoints (e.g. accel, kappa) per batch item; populated when action engine is used
+    std::vector<std::vector<FutureTrajectoryPoint>> outputTrajectories;
+
+    std::vector<rt::audioUtils::AudioData> outputAudios; //!< Generated audio data (Qwen3-Omni only)
+
+    //! Why each request halted (EOS, length, stop string, cancel, error); see `runtime/streaming.h`.
+    std::vector<FinishReason> finishReasons;
+};
+
+/*! \brief RoPE (Rotary Position Embedding) type enumeration
+ */
+enum class RopeType
+{
+    kDefault,  //!< Default 1-D RoPE that specified by the original paper
+    kDynamic,  //!< Dynamic RoPE type used by InternVL-3
+    kLongRope, //!< Long RoPE type used by Phi-4
+    kMRope,    //!< MRope type used by Qwen2-VL
+    kNoRope,   //!< No positional encoding (e.g., Nemotron-Nano)
+};
+
+/*! \brief Long-Rope specific parameters */
+struct LongRopeParams
+{
+    int32_t originalMaxPositionEmbeddings{-1}; //!< Original maximum position embeddings from training
+    std::vector<float> longFactor;             //!< Long factor array for each rotary dimension
+    std::vector<float> shortFactor;            //!< Short factor array for each rotary dimension
+};
+
+/*! \brief RoPE configuration structure with optional Long-Rope parameters
+ *
+ *  Contains common RoPE fields and (optionally) Long-Rope specific parameters when type==kLongRope.
+ */
+struct RopeConfig
+{
+    RopeType type{RopeType::kDefault};        //!< Type of RoPE to use
+    float rotaryScale{1.0F};                  //!< Scaling factor for rotary embeddings
+    float rotaryTheta{100000.0F};             //!< Base frequency for rotary embeddings
+    int32_t maxPositionEmbeddings{32768};     //!< Maximum position embeddings supported
+    std::optional<LongRopeParams> longRope{}; //!< Long-Rope specific parameters
+};
+
+/*! \brief Collect rope configuration from the model config
+ *
+ *  Parses the common RoPE fields as well as LongRoPE-specific parameters when the
+ *  model requests the longrope variant. Default values are used if certain fields
+ *  are not specified in the model config.
+ *
+ *  \param config [JSON] The model config file supplied with the model
+ *  \return The parsed rope configuration
+ *  \throws nlohmann::json::type_error if JSON value types don't match expected types
+ */
+RopeConfig collectRopeConfig(nlohmann::json const& config);
+
+/*! \brief Initialize the rope cos/sin cache tensor for persistent type of RoPE (default, longrope)
+ *
+ *  \param cosSinCache [GPU] The tensor to store the rope cos/sin cache
+ *  \param config [RopeConfig] The basic rope configuration
+ *  \param stream [CUDA stream] The stream to execute the initialization
+ *  \return True if the initialization is successful, false otherwise
+ */
+bool initializeRopeCosSinCache(rt::Tensor& cosSinCache, RopeConfig const& config, cudaStream_t stream) noexcept;
+
+/*! \brief Initialize an identity cos/sin cache for models without positional encoding (NoPE)
+ *
+ *  Fills the first half of each position's rotaryDim with 1.0 (cos) and the
+ *  second half with 0.0 (sin), making the RoPE kernel a pass-through.
+ *
+ *  \param cosSinCache [GPU] The tensor to fill, shape [1, maxLength, rotaryDim]
+ *  \param stream [CUDA stream] The stream to execute the copy
+ *  \return True on success
+ */
+bool initializeNopeCosSinCache(rt::Tensor& cosSinCache, cudaStream_t stream) noexcept;
+
+/*! \brief Initialize the rope cos/sin cache tensor for long rope type
+ *
+ *  \param shortCosSinCache [GPU] The tensor to store the short rope cos/sin cache
+ *  \param longCosSinCache [GPU] The tensor to store the long rope cos/sin cache
+ *  \param config [RopeConfig] The rope configuration
+ *  \param stream [CUDA stream] The stream to execute the initialization
+ *  \return True if the initialization is successful, false otherwise
+ *  \throws std::runtime_error if CUDA operations fail
+ */
+bool initializeLongRopeCosSinCache(
+    rt::Tensor& shortCosSinCache, rt::Tensor& longCosSinCache, RopeConfig const& config, cudaStream_t stream);
+
+/*!
+ * @brief Format rope configuration into string
+ */
+std::string formatRopeConfig(RopeConfig const& config);
+
+/**
+ * @brief Compact CPU vector by removing evicted batches
+ *
+ * This utility function compacts a std::vector by removing elements at evicted batch indices.
+ * Used for batch eviction to remove finished sequences from CPU context vectors.
+ *
+ * @tparam T Element type
+ * @param batchMapping      [oldActiveBatch] CPU vector (const input), mapping[i] = newBatchIdx or -1 (evict)
+ * @param vec               Vector to compact (output, modified in-place)
+ * @throws std::invalid_argument if sizes of input vectors don't match
+ */
+template <typename T>
+void compactVector(std::vector<int32_t> const& batchMapping, std::vector<T>& vec);
+
+/**
+ * @brief Build batch mapping from finished states
+ *
+ * Creates a mapping vector that maps old batch indices to new batch indices.
+ * Finished batches are marked with -1 for eviction.
+ *
+ * @param finishedStates    [oldActiveBatch] CPU vector indicating which batches are finished (0=not finished,
+ * 1=finished)
+ * @return Vector mapping old batch indices to new indices (-1 for evicted batches)
+ */
+std::vector<int32_t> buildBatchMapping(std::vector<int8_t> const& finishedStates);
+
+//=============================================================================
+// Embedding Loading Utilities
+//=============================================================================
+
+/*! \brief FP8 embedding block size (fixed at 128)
+ *
+ *  This matches the quantization granularity: scales shape is [vocabSize, hiddenSize/128]
+ */
+inline constexpr int64_t kFP8EmbeddingBlockSize = 128;
+
+/*! \brief Embedding data - supports both FP16 and FP8 formats
+ *
+ *  The embedding table datatype determines the format:
+ *  - FP16: table is FP16, tableScalingFactor is empty
+ *  - FP8: table is FP8 (E4M3), tableScalingFactor contains FP32 per-group scales
+ *
+ *  The kernel functions automatically dispatch based on table.getDataType().
+ */
+//! Read-only CPU mapping of an FP16 safetensors embedding (never CUDA-registered).
+struct MmapEmbedding
+{
+    std::shared_ptr<void> mapping; //!< Owns the mmap lifetime.
+    size_t dataOffset{};           //!< Byte offset of the first embedding row.
+    int64_t vocabSize{};
+    int64_t hiddenSize{};
+};
+
+struct EmbeddingData
+{
+    rt::Tensor table;              //!< Embedding table [vocabSize, hiddenSize] (FP16 or FP8)
+    rt::Tensor tableScalingFactor; //!< FP32 per-group scales [vocabSize, hiddenSize/128] (only if FP8)
+    std::shared_ptr<MmapEmbedding> mapped; //!< CPU-only alternative; table stays empty.
+
+    //! Lookup text tokens into an existing GPU buffer. CPU IDs are accepted only in mmap mode.
+    //! Mmap staging copies complete before return, including on reuse/destruction.
+    void lookup(rt::Tensor const& tokenIds, rt::Tensor& output, cudaStream_t stream) const;
+
+    //! \brief Returns scales as OptionalInputTensor (std::nullopt when FP16, reference when FP8)
+    rt::OptionalInputTensor scalesAsOptional() const
+    {
+        return tableScalingFactor.getShape().volume() > 0 ? rt::OptionalInputTensor{tableScalingFactor} : std::nullopt;
+    }
+};
+
+/*! \brief Load embedding table from safetensors file (auto-detects FP16 vs FP8 by dtype)
+ *
+ *  Loads embedding.safetensors and detects format by checking the "embedding" tensor dtype:
+ *  - FP8: loads "embedding" (FP8) + "embedding_scale" (FP32)
+ *  - FP16: loads "embedding" (FP16)
+ *
+ *  \param embeddingPath Path to embedding.safetensors file
+ *  \param stream CUDA stream for async operations
+ *  \return EmbeddingData with loaded tensors and format flag
+ *  \throws std::runtime_error if file not found, tensors missing, or invalid dtypes
+ */
+EmbeddingData loadEmbeddingTable(std::filesystem::path const& embeddingPath, cudaStream_t stream);
+
+/*!
+ * @brief Clamp max generation length against KV-cache capacity across the full active batch
+ *
+ * Uses the smallest remaining KV budget across all active sequences so the shared
+ * generation limit cannot overrun any batch item.
+ *
+ * @param effectivePrefillLengths Effective prefill lengths for each active sequence
+ * @param requestedMaxGenerateLength User-requested max generation length
+ * @param kvCacheCapacity Total KV-cache capacity available to the runtime
+ * @param kvCacheReserveLength Extra KV reserve required by the runtime mode
+ * @return Clamped max generation length, never below 0
+ */
+int32_t clampMaxGenerateLengthForKVCapacity(std::vector<int32_t> const& effectivePrefillLengths,
+    int32_t requestedMaxGenerateLength, int32_t kvCacheCapacity, int32_t kvCacheReserveLength);
+
+/*!
+ * @brief Generate multimodal indices for embeddingLookupMultimodal kernel
+ *
+ * Scans input IDs and generates sequential indices for audio/image embeddings.
+ * Audio and image indices are tracked independently, both globally across batches.
+ *
+ * @param inputIds Input token IDs on CPU [batchSize, seqLen]
+ * @param audioTokenId Special token ID for audio, or std::nullopt if no audio
+ * @param imageTokenId Special token ID for image, or std::nullopt if no image
+ * @param vocabSize Vocabulary size (tokens >= vocabSize are treated as image tokens)
+ * @return multimodalIndices tensor on CPU [batchSize, seqLen]
+ */
+rt::Tensor generateMultimodalIndices(rt::Tensor const& inputIds, std::optional<int32_t> audioTokenId,
+    std::optional<int32_t> imageTokenId, int32_t vocabSize);
+
+} // namespace rt
+} // namespace trt_edgellm

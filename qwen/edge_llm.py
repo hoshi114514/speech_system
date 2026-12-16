@@ -24,12 +24,17 @@ DEFAULT_PERSONA_PATH = _ROOT / "persona.md"
 def _load_binding():
     # These must be set before loading the native runtime and constructing engines.
     os.environ.setdefault("EDGELLM_MMAP_EMBEDDING", "1")
-    os.environ.setdefault("EDGELLM_PLUGIN_PATH", str(_BUILD / "libNvInfer_edgellm_plugin.so"))
-    binding_dir = Path(os.environ.get("EDGELLM_BINDING_DIR", str(_BUILD / "pybind")))
+    default_plugin = (_ROOT / "build/pristine-libs" if os.environ.get("QWEN_RUNTIME_BACKEND", "owned") == "owned" else _BUILD)
+    os.environ.setdefault("EDGELLM_PLUGIN_PATH", str(default_plugin / "libNvInfer_edgellm_plugin.so"))
+    backend = os.environ.get("QWEN_RUNTIME_BACKEND", "owned")
+    if backend not in ("owned", "legacy"):
+        raise ValueError("QWEN_RUNTIME_BACKEND must be owned or legacy")
+    default_dir = _ROOT / "build/qwen-owned" if backend == "owned" else _BUILD / "pybind"
+    binding_dir = Path(os.environ.get("QWEN_BINDING_DIR" if backend == "owned" else "EDGELLM_BINDING_DIR", str(default_dir)))
     if str(binding_dir) not in sys.path:
         sys.path.insert(0, str(binding_dir))
     try:
-        return importlib.import_module("_edgellm_runtime")
+        return importlib.import_module("_qwen_runtime" if backend == "owned" else "_edgellm_runtime")
     except ImportError as exc:
         raise ImportError(
             "Cannot load the native Edge-LLM binding. Build on the target with "
@@ -63,7 +68,8 @@ class EdgeLLM:
         self._runtime = self._binding.LLMRuntime(str(self.model_dir))
         try:
             if capture_cuda_graph:
-                self._runtime.capture_decoding_cuda_graph()
+                if not self._runtime.capture_decoding_cuda_graph():
+                    raise RuntimeError("CUDA Graph capture failed")
         except BaseException:
             self.close()
             raise

@@ -6,9 +6,19 @@
     " 7917641ff965959afae189afb5f052524395525c 3rdParty/googletest (7917641)",
     " 22db828de4e24818599931dca17e0f111e1e895f 3rdParty/nlohmannJson (22db828)"
   ],
-  "patch": "sdk_dirty.patch",
-  "extra_source_files": [
-    "cpp/profiling/ttsStageProfile.h"
-  ],
-  "instructions": "Use a separate SDK checkout at base_commit, initialize submodules, apply sdk_dirty.patch once, then overlay sdk_extra/. Set EDGELLM_SDK_DIR to that checkout. Review redistribution licenses before publication."
+  "owned_runtime": {
+    "base_commit": "873ca223a844509f93ec081095d98db2de57c470",
+    "requires_sdk_dirty_patch": false,
+    "source": "runtime/",
+    "binding": "_qwen_runtime",
+    "sdk_source": "pristine checkout/archive, submodules at recorded commits",
+    "legacy_patch": "sdk_dirty.patch retained only for optional legacy backend/historical export",
+    "unsupported_mmap": [
+      "multimodal",
+      "TTS",
+      "EAGLE/MTP"
+    ],
+    "architecture_note": "Legacy LLMEngineRunner does not bind external AWQ FFN tensors. Reuse mature unified runtime with EngineExecutor, ExternalWeightManager and app-owned mmap overrides instead. No legacy inspector header patch required."
+  },
+  "instructions": "Use pristine SDK at base_commit with recorded submodules. Do NOT apply sdk_dirty.patch for owned runtime. Build with build_owned_runtime.sh. Historical legacy files may remain but are not owned-runtime dependencies."
 }
