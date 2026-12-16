@@ -20,11 +20,9 @@ Qwen 每个增量立即传给 CosyVoice，不等整句、标点或完整回答�
 默认路径以当前项目目录为基准，不再自动加载历史实验目录的环境：
 
 ```bash
-# 单次运行：终端流式显示回答，实时追加写入独立 WAV 文件
-bash /home/liuheng/speech_system/system/run.sh --text '你好，请用一句简短的话介绍你自己。'
-
-# 交互模式：加载一次，连续多轮请求；/quit 退出
-bash /home/liuheng/speech_system/system/run.sh
+cd /path/to/speech_system
+bash system/run.sh --text '你好，请用一句简短的话介绍你自己。'
+bash system/run.sh  # 交互模式
 ```
 
 参数：`--output-dir`、`--max-new-tokens`（默认 256）、`--timeout`（默认 180 秒）。CLI 默认不播放音频；通过 `on_audio` 可接入播放器或其他消费者。每个 PCM chunk 为 24000 Hz、单声道、signed int16 little-endian，没有 WAV 头。
@@ -64,7 +62,7 @@ asyncio.run(main())
 
 ## 环境与部署
 
-可覆盖：`QWEN_ROOT`、`COSYVOICE_ROOT`、`PYTHON`、`EDGELLM_BUILD_DIR`、`EDGELLM_BINDING_DIR`、`EDGELLM_MODEL_DIR`、`COSYVOICE_CONFIG`、`COSYVOICE_MODEL_DIR`、`COSYVOICE_PLUGIN_PATH`、`TRT_LIB_DIR`、`CUDA_VISIBLE_DEVICES`。
+可覆盖的部署变量：`QWEN_ROOT`、`COSYVOICE_ROOT`、`PYTHON`、`QWEN_BINDING_DIR`、`EDGELLM_PLUGIN_PATH`、`EDGELLM_MODEL_DIR`、`COSYVOICE_CONFIG`、`COSYVOICE_MODEL_DIR`、`COSYVOICE_PLUGIN_PATH`、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_VISIBLE_DEVICES`。
 
 Qwen 和 CosyVoice worker 的插件分别设置，不能误用同一个 `EDGELLM_PLUGIN_PATH`。迁移 Jetson 时必须提供目标平台重编译的 binding、worker、engine 和兼容 TensorRT 环境；当前 4090 测试不能代表 Orin 已通过。
 
@@ -81,11 +79,10 @@ Qwen 和 CosyVoice worker 的插件分别设置，不能误用同一个 `EDGELLM
 
 - Qwen 接口：`../qwen/edge_llm.py`；persona：`../qwen/persona.md`。
 - Qwen 模型：`../models/qwen/llm`。
-- Qwen binding / 插件：`../qwen/build/orin/pybind`、`../qwen/build/orin/libNvInfer_edgellm_plugin.so`。
+- Qwen binding / plugin：`../qwen/build/qwen-owned/`、`../qwen/build/pristine-libs/libNvInfer_edgellm_plugin.so`。
+- Qwen engine：`../models/qwen/llm/engine/`。
 - CosyVoice 模型：`../models/cosyvoice`。
 - CosyVoice worker：`../cosyvoice/build/bin/{duplex,acoustic}`。
 - CosyVoice 配置：`../cosyvoice/config/runtime.json`；插件默认按 cosyvoice 目录解析，或使用 `COSYVOICE_PLUGIN_PATH`。
 
-以上相对路径均相对于 system 目录。可通过环境变量指定目标平台的 Python、TensorRT 库、binding 和 engine；不自动回退到旧模型目录。默认输出写入 system/outputs。
-
-注意：整理后的当前目录尚未包含 Qwen 的 llm.engine、Qwen binding / 插件和 CosyVoice build 产物。须构建或指定匹配目标平台的文件后才能运行。上面的实机数据是整理目录前的测试记录，不代表本次路径调整后重新完成了推理验证。
+以上默认路径均从仓库目录结构推导：代码在 `qwen/`、`cosyvoice/`、`system/`，模型与 engine 在 `models/`。可用环境变量覆盖部署路径；仓库移动时不需要修改文档里的个人目录。注意：当前 checkout 未必包含模型或目标平台 build 产物，需先准备模型并按各组件 README 构建。

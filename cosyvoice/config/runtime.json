@@ -1,5 +1,5 @@
 {
-  "model_dir": "/home/liuheng/speech_system/models/cosyvoice",
+  "model_dir": "../../models/cosyvoice",
   "files": {
     "aux_bin": "cosyvoice_edge_aux.bin",
     "aux_json": "cosyvoice_edge_aux.json",

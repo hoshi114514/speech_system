@@ -16,29 +16,22 @@ import threading
 
 _ROOT = Path(__file__).resolve().parent
 _SDK = Path(os.environ.get("EDGELLM_SDK_DIR", str(_ROOT / "sdk")))
-_BUILD = Path(os.environ.get("EDGELLM_BUILD_DIR", str(_ROOT / "build/orin")))
-DEFAULT_MODEL_DIR = Path(os.environ.get("EDGELLM_MODEL_DIR", str(_ROOT / "engines/orin")))
+DEFAULT_MODEL_DIR = Path(os.environ.get("EDGELLM_MODEL_DIR", str(_ROOT.parent / "models/qwen/llm/engine")))
 DEFAULT_PERSONA_PATH = _ROOT / "persona.md"
 
 
 def _load_binding():
-    # These must be set before loading the native runtime and constructing engines.
     os.environ.setdefault("EDGELLM_MMAP_EMBEDDING", "1")
-    default_plugin = (_ROOT / "build/pristine-libs" if os.environ.get("QWEN_RUNTIME_BACKEND", "owned") == "owned" else _BUILD)
-    os.environ.setdefault("EDGELLM_PLUGIN_PATH", str(default_plugin / "libNvInfer_edgellm_plugin.so"))
-    backend = os.environ.get("QWEN_RUNTIME_BACKEND", "owned")
-    if backend not in ("owned", "legacy"):
-        raise ValueError("QWEN_RUNTIME_BACKEND must be owned or legacy")
-    default_dir = _ROOT / "build/qwen-owned" if backend == "owned" else _BUILD / "pybind"
-    binding_dir = Path(os.environ.get("QWEN_BINDING_DIR" if backend == "owned" else "EDGELLM_BINDING_DIR", str(default_dir)))
+    os.environ.setdefault("EDGELLM_PLUGIN_PATH", str(_ROOT / "build/pristine-libs/libNvInfer_edgellm_plugin.so"))
+    binding_dir = Path(os.environ.get("QWEN_BINDING_DIR", str(_ROOT / "build/qwen-owned")))
     if str(binding_dir) not in sys.path:
         sys.path.insert(0, str(binding_dir))
     try:
-        return importlib.import_module("_qwen_runtime" if backend == "owned" else "_edgellm_runtime")
+        return importlib.import_module("_qwen_runtime")
     except ImportError as exc:
         raise ImportError(
-            "Cannot load the native Edge-LLM binding. Build on the target with "
-            "./build_runtime.sh using the same PYTHON executable as ./run_chat.sh. "
+            "Cannot load the native Qwen runtime. Build on the target with "
+            "./build_owned_runtime.sh using the same PYTHON executable as ./run_chat.sh. "
             f"SDK={_SDK}, binding_dir={binding_dir}. Check TensorRT/CUDA "
             f"LD_LIBRARY_PATH and Python ABI. Original error: {exc}"
         ) from exc

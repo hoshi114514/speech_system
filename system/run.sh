@@ -5,14 +5,13 @@ PROJECT_DIR="$(cd -- "$SYSTEM_DIR/.." && pwd)"
 # All defaults refer to this checkout; no historical experiment environment.
 export QWEN_ROOT="${QWEN_ROOT:-$PROJECT_DIR/qwen}"
 export COSYVOICE_ROOT="${COSYVOICE_ROOT:-$PROJECT_DIR/cosyvoice}"
-export EDGELLM_BUILD_DIR="${EDGELLM_BUILD_DIR:-$QWEN_ROOT/build/orin}"
-export EDGELLM_BINDING_DIR="${EDGELLM_BINDING_DIR:-$EDGELLM_BUILD_DIR/pybind}"
-export EDGELLM_PLUGIN_PATH="${EDGELLM_PLUGIN_PATH:-$EDGELLM_BUILD_DIR/libNvInfer_edgellm_plugin.so}"
-export EDGELLM_MODEL_DIR="${EDGELLM_MODEL_DIR:-$PROJECT_DIR/models/qwen/llm}"
+export QWEN_BINDING_DIR="${QWEN_BINDING_DIR:-$QWEN_ROOT/build/qwen-owned}"
+export EDGELLM_PLUGIN_PATH="${EDGELLM_PLUGIN_PATH:-$QWEN_ROOT/build/pristine-libs/libNvInfer_edgellm_plugin.so}"
+export EDGELLM_MODEL_DIR="${EDGELLM_MODEL_DIR:-$PROJECT_DIR/models/qwen/llm/engine}"
 export COSYVOICE_MODEL_DIR="${COSYVOICE_MODEL_DIR:-$PROJECT_DIR/models/cosyvoice}"
 export COSYVOICE_CONFIG="${COSYVOICE_CONFIG:-$COSYVOICE_ROOT/config/runtime.json}"
 export EDGELLM_MMAP_EMBEDDING="${EDGELLM_MMAP_EMBEDDING:-1}"
-LIB_PATH="$EDGELLM_BUILD_DIR:${CUDA_HOME:-/usr/local/cuda}/lib64"
+LIB_PATH="$QWEN_ROOT/build/qwen-owned:$QWEN_ROOT/build/pristine-libs:${CUDA_HOME:-/usr/local/cuda}/lib64"
 if [[ -n "${TRT_PACKAGE_DIR:-}" ]]; then
     LIB_PATH="$TRT_PACKAGE_DIR/lib:$TRT_PACKAGE_DIR/lib64:$TRT_PACKAGE_DIR/lib/aarch64-linux-gnu:$LIB_PATH"
 fi

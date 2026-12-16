@@ -20,7 +20,7 @@ import wave
 BASE = Path(__file__).resolve().parent
 PROJECT = BASE.parent
 QWEN = Path(os.environ.get('QWEN_ROOT', PROJECT / 'qwen')).expanduser().resolve()
-MODEL = Path(os.environ.get('EDGELLM_MODEL_DIR', PROJECT / 'models/qwen/llm')).expanduser().resolve()
+MODEL = Path(os.environ.get('EDGELLM_MODEL_DIR', PROJECT / 'models/qwen/llm/engine')).expanduser().resolve()
 COSY = Path(os.environ.get('COSYVOICE_ROOT', PROJECT / 'cosyvoice')).expanduser().resolve()
 
 

@@ -25,4 +25,4 @@ cmake -S "$ROOT/runtime" -B "$OWNED_BUILD" \
  -DPython_EXECUTABLE="$(command -v "$PYTHON")" -Dpybind11_DIR="$PYBIND_DIR" \
  -DCMAKE_BUILD_TYPE=Release
 cmake --build "$OWNED_BUILD" --parallel "${JOBS:-2}"
-printf '%s\n' "Built owned runtime. Set QWEN_RUNTIME_BACKEND=owned QWEN_BINDING_DIR=$OWNED_BUILD EDGELLM_PLUGIN_PATH=$LIB_BUILD/libNvInfer_edgellm_plugin.so"
+printf '%s\n' "Built owned Qwen runtime. Binding: $OWNED_BUILD; plugin: $LIB_BUILD/libNvInfer_edgellm_plugin.so"
