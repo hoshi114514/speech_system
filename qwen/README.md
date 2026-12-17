@@ -8,17 +8,12 @@
 
 ```bash
 cd /path/to/speech_system
-conda activate cosyvoice
-export PYTHON="$(command -v python)"
-export TRT_PACKAGE_DIR=/usr
-export CUDA_DIR=/usr/local/cuda
-export QWEN_SDK_DIR=/path/to/TensorRT-Edge-LLM  # pristine commit，含 submodules
-
+conda activate cosyvoice  # 若使用该环境
 bash qwen/build_owned_runtime.sh
 bash qwen/build_engine.sh
 ```
 
-`build_engine.sh` 从 `models/qwen/llm/` 读取 ONNX 和外置权重，生成 `models/qwen/llm/engine/`。模型、engine、SDK 和编译产物均不进 Git。若要重建已有 engine，显式传 `--overwrite`；脚本会先保留旧目录备份。
+构建脚本从 `qwen/env.sh` 自动选择当前 Python、系统 CUDA/TensorRT 默认位置，并探测仓库同级的 `TensorRT-Edge-LLM` SDK。若 SDK 放在其他位置，只需在 `qwen/env.sh` 顶部设置 `QWEN_SDK_DIR=/你的/SDK/目录` 一次；不需要写入 `.bashrc`。`build_engine.sh` 从 `models/qwen/llm/` 读取 ONNX 和外置权重，生成 `models/qwen/llm/engine/`。
 
 ## 运行
 

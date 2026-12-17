@@ -4,7 +4,7 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/env.sh"
-: "${QWEN_SDK_DIR:?Set QWEN_SDK_DIR to pristine SDK commit 873ca223a844509f93ec081095d98db2de57c470 with submodules}"
+: "${QWEN_SDK_DIR:?Edge-LLM SDK not found. Set QWEN_SDK_DIR once at the top of this script.}"
 ARCH="${QWEN_CUDA_ARCH:-87}"
 LIB_BUILD="${QWEN_SDK_BUILD_DIR:-$ROOT/build/pristine-libs}"
 OWNED_BUILD="${QWEN_OWNED_BUILD_DIR:-$ROOT/build/qwen-owned}"

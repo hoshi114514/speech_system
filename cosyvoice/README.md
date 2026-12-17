@@ -4,20 +4,17 @@
 
 ## 构建（目标设备）
 
-需要兼容的 CUDA、TensorRT headers/runtime、C++ 编译器和 Edge-LLM SDK（含 append session 接口）。在目标设备上准备依赖后：
+需要兼容的 CUDA、TensorRT headers/runtime、C++ 编译器和已编译的 Edge-LLM SDK（含 append session 接口）。构建脚本会自动查找常见 SDK、静态库、插件和 TensorRT 安装位置；仅在自动检测不到或 SDK 放在非标准路径时设置对应变量：
 
 ```bash
 cd /path/to/speech_system
-export LLM_SDK_DIR=/path/to/TensorRT-Edge-LLM
-export TRT_PACKAGE_DIR=/path/to/tensorrt-headers-package
-export TRT_LIB_DIR=/path/to/tensorrt-libs
-export EDGELLM_CORE_LIB=/path/to/libedgellmCore.a
-export EDGELLM_PLUGIN_PATH=/path/to/libNvInfer_edgellm_plugin.so
-export CUDA_HOME=/usr/local/cuda
+export LLM_SDK_DIR=/path/to/TensorRT-Edge-LLM  # 仅 SDK 不在仓库旁边时需要
 bash cosyvoice/tools/build.sh
 ```
 
-程序和插件生成在 `cosyvoice/build/`；不要把编译产物放进模型目录或提交 Git。插件会复制到 `cosyvoice/build/lib/`，运行默认使用该副本。所有 engine 必须与目标设备、CUDA 和 TensorRT 版本匹配；工作站 engine 不保证能在 Jetson 使用。
+可选覆盖变量：`LLM_SDK_DIR`、`EDGELLM_CORE_LIB`、`EDGELLM_PLUGIN_PATH`、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_HOME`。脚本会在缺少文件时指出具体变量，不要求手工填写可自动检测的路径。
+
+程序和插件生成在 `cosyvoice/build/`；模型与 engine 放在 `models/cosyvoice/`。所有 engine 必须与目标设备、CUDA 和 TensorRT 版本匹配；工作站 engine 不保证能在 Jetson 使用。
 
 ## 配置与启动
 

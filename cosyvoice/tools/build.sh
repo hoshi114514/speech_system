@@ -3,9 +3,12 @@ set -euo pipefail
 P="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd -- "$P/../.." && pwd)"
 source "$P/tools/env.sh"
-: "${EDGELLM_CORE_LIB:?Set EDGELLM_CORE_LIB to SDK libedgellmCore.a with append functions}"
-EDGELLM_PLUGIN_PATH="${EDGELLM_PLUGIN_PATH:-$P/build/lib/libNvInfer_edgellm_plugin.so}"
-if [[ ! -f "$EDGELLM_PLUGIN_PATH" ]]; then : "${EDGELLM_PLUGIN_PATH:?Set EDGELLM_PLUGIN_PATH to the SDK plugin .so}"; fi
+: "${LLM_SDK_DIR:?Could not find TensorRT-Edge-LLM SDK; set LLM_SDK_DIR}"
+: "${EDGELLM_CORE_LIB:?Could not find libedgellmCore.a; set EDGELLM_CORE_LIB}"
+: "${EDGELLM_PLUGIN_PATH:?Could not find Edge-LLM plugin; set EDGELLM_PLUGIN_PATH}"
+[[ -f "$EDGELLM_CORE_LIB" ]] || { printf 'Missing SDK library: %s\\n' "$EDGELLM_CORE_LIB" >&2; exit 1; }
+[[ -f "$EDGELLM_PLUGIN_PATH" ]] || { printf 'Missing plugin: %s\\n' "$EDGELLM_PLUGIN_PATH" >&2; exit 1; }
+[[ -f "$TRT_LIB_DIR/libnvinfer.so.10" ]] || { printf 'Missing TensorRT library: %s\\n' "$TRT_LIB_DIR/libnvinfer.so.10" >&2; exit 1; }
 mkdir -p "$P/build/bin" "$P/build/lib"
 I=(-I"$P/include" -I"$LLM_SDK_DIR/cpp" -I"$LLM_SDK_DIR/3rdParty/nlohmannJson/include" -I"$CUDA_HOME/include" -I"$TRT_PACKAGE_DIR/include")
 L=("$TRT_LIB_DIR/libnvinfer.so.10" -L"$CUDA_HOME/lib64" -lcudart -Wl,-rpath,"$TRT_LIB_DIR:$CUDA_HOME/lib64")
