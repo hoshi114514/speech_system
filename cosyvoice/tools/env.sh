@@ -12,21 +12,15 @@ find_first() {
 
 export LLM_SDK_DIR="${LLM_SDK_DIR:-}"
 if [[ -z "$LLM_SDK_DIR" ]]; then
-    for candidate in "$ROOT/TensorRT-Edge-LLM" "$ROOT/../TensorRT-Edge-LLM" "$ROOT/sdk" "$HOME/liuheng/TensorRT-Edge-LLM" "$HOME/TensorRT-Edge-LLM" /home/jetson/liuheng/TensorRT-Edge-LLM; do
-        if [[ -d "$candidate/cpp" ]]; then LLM_SDK_DIR="$candidate"; break; fi
-    done
-    if [[ -z "$LLM_SDK_DIR" ]]; then
-        for candidate in "$HOME/liuheng/TensorRT-Edge-LLM" "$HOME/TensorRT-Edge-LLM"; do
-            if [[ -d "$candidate/cpp" ]]; then LLM_SDK_DIR="$candidate"; break; fi
-        done
-    fi
+    SDK_ROOT="$(find "$HOME" -maxdepth 5 -type d -name TensorRT-Edge-LLM -print -quit 2>/dev/null || true)"
+    if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/cpp" ]]; then LLM_SDK_DIR="$SDK_ROOT"; fi
 fi
 export LLM_SDK_DIR
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export TRT_PACKAGE_DIR="${TRT_PACKAGE_DIR:-/usr}"
 if [[ -z "${TRT_LIB_DIR:-}" ]]; then
-    TRT_LIBRARY="$(ldconfig -p 2>/dev/null | awk '/libnvinfer\.so\.10 / {print $NF; exit}')"
+    TRT_LIBRARY="$(ldconfig -p 2>/dev/null | awk '/libnvinfer\.so\.10 / {found=$NF} END {if (found) print found}')"
     if [[ -n "$TRT_LIBRARY" ]]; then TRT_LIB_DIR="$(dirname "$TRT_LIBRARY")"; else TRT_LIB_DIR="/usr/lib/aarch64-linux-gnu"; fi
 fi
 export TRT_LIB_DIR
