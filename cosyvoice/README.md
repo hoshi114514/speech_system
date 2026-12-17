@@ -4,15 +4,16 @@
 
 ## 构建（目标设备）
 
-需要兼容的 CUDA、TensorRT headers/runtime、C++ 编译器和已编译的 Edge-LLM SDK（含 append session 接口）。构建脚本会自动查找常见 SDK、静态库、插件和 TensorRT 安装位置；仅在自动检测不到或 SDK 放在非标准路径时设置对应变量：
+需要 CMake >= 3.20、兼容的 CUDA/TensorRT 开发环境，以及 Edge-LLM SDK 源码和该源码对应的已编译 kernels/plugin。脚本自动定位仓库同级的 SDK；SDK 在其他位置时，只需在 `tools/env.sh` 中设置一次 `LLM_SDK_DIR`。
 
 ```bash
 cd /path/to/speech_system
-export LLM_SDK_DIR=/path/to/TensorRT-Edge-LLM  # 仅 SDK 不在仓库旁边时需要
 bash cosyvoice/tools/build.sh
 ```
 
-可选覆盖变量：`LLM_SDK_DIR`、`EDGELLM_CORE_LIB`、`EDGELLM_PLUGIN_PATH`、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_HOME`。脚本会在缺少文件时指出具体变量，不要求手工填写可自动检测的路径。
+构建直接编译 SDK runtime 源码（保留 legacy `LLMEngineRunner`）与 CosyVoice bridge，仅链接 `libedgellmKernels.a`；不再链接重叠的 Core 静态库。CUDA device link 交给 CMake 处理，不修改或重编共享 SDK 的 kernel/plugin。首次会编译 runtime 源码，后续增量构建。
+
+默认从同一个 SDK `build/` 目录读取 `cpp/libedgellmKernels.a` 和插件。可选覆盖：`COSYVOICE_SDK_BUILD_DIR`、`EDGELLM_KERNEL_LIB`、`EDGELLM_PLUGIN_PATH`、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_HOME`。Jetson 默认 `CUDA_ARCH=sm_87`、`JOBS=2`；其他 GPU 需指定对应架构。产物仍位于 `cosyvoice/build/bin/` 和 `cosyvoice/build/lib/`。SDK 源码必须与 kernels/plugin 一致，路径存在不代表版本兼容。
 
 程序和插件生成在 `cosyvoice/build/`；模型与 engine 放在 `models/cosyvoice/`。所有 engine 必须与目标设备、CUDA 和 TensorRT 版本匹配；工作站 engine 不保证能在 Jetson 使用。
 
