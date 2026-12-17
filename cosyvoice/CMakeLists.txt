@@ -57,6 +57,19 @@ set_target_properties(cosyEdgeAppend PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build/lib"
     BUILD_RPATH "$ORIGIN;${TRT_LIB_DIR}")
 
+# Workers use SDK tokenizer utilities directly; they must not depend on private
+# C++ symbols from the bridge, whose public ABI is restricted to cv*.
+add_library(cosyvoice_tokenizer STATIC
+    "${LLM_SDK_DIR}/cpp/tokenizer/preTokenizer.cpp"
+    "${LLM_SDK_DIR}/cpp/tokenizer/tokenizerUtils.cpp"
+    "${LLM_SDK_DIR}/cpp/tokenizer/unicodeData.cpp"
+    "${LLM_SDK_DIR}/cpp/common/stringUtils.cpp"
+    "${LLM_SDK_DIR}/cpp/common/utf8.cpp")
+target_include_directories(cosyvoice_tokenizer PRIVATE
+    "${LLM_SDK_DIR}/cpp" "${LLM_SDK_DIR}/3rdParty/nlohmannJson/include"
+    "${TRT_INCLUDE_DIR}")
+target_link_libraries(cosyvoice_tokenizer PRIVATE CUDA::cudart)
+
 foreach(worker IN ITEMS duplex acoustic tokenize)
     add_executable(${worker} "src/${worker}.cpp")
     target_include_directories(${worker} PRIVATE include
@@ -65,7 +78,7 @@ foreach(worker IN ITEMS duplex acoustic tokenize)
     target_link_libraries(${worker} PRIVATE "${TRT_LIBRARY}" CUDA::cudart
         Threads::Threads ${CMAKE_DL_LIBS})
     if(NOT worker STREQUAL "acoustic")
-        target_link_libraries(${worker} PRIVATE cosyEdgeAppend)
+        target_link_libraries(${worker} PRIVATE cosyEdgeAppend cosyvoice_tokenizer)
     endif()
     set_target_properties(${worker} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build/bin"
