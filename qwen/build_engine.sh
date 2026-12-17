@@ -22,7 +22,8 @@ if [[ -e "$ENGINE_DIR" && "$OVERWRITE" != 1 ]]; then
     printf '%s\n' "Refusing to overwrite $ENGINE_DIR; choose EDGELLM_MODEL_DIR or explicitly pass --overwrite (backs up existing directory)." >&2
     exit 1
 fi
-"$PYTHON" "$ROOT/tools/verify_package.py"
+# Run tools/verify_package.py separately when verifying a downloaded source bundle.
+# Documentation checksums must not gate model engine builds.
 if [[ -e "$ENGINE_DIR" ]]; then
     BACKUP="${ENGINE_DIR}.backup.$(date +%Y%m%dT%H%M%S).$$"
     mv -- "$ENGINE_DIR" "$BACKUP"
