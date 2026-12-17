@@ -100,21 +100,6 @@ extern "C" char const* cvLayerProfilerJson()
     profileJson = stream.str();
     return profileJson.c_str();
 }
-extern "C" char const* cvEngineInspectorJson(void* handle)
-{
-    thread_local std::string inspectorJson;
-    try
-    {
-        auto const& bridge = *static_cast<Bridge*>(handle);
-        inspectorJson = bridge.runner->getEngineInspectorJson();
-        return inspectorJson.c_str();
-    }
-    catch (std::exception const& error)
-    {
-        lastError = error.what();
-        return nullptr;
-    }
-}
 extern "C" void* cvCreate(char const* enginePath, char const* configPath, void* streamPtr)
 {
     try
