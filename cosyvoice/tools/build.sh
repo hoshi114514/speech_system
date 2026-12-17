@@ -15,8 +15,8 @@ printf 'Building CosyVoice workers with SDK: %s\\nTensorRT libraries: %s\\n' "$L
 mkdir -p "$P/build/bin" "$P/build/lib"
 I=(-I"$P/include" -I"$LLM_SDK_DIR/cpp" -I"$LLM_SDK_DIR/3rdParty/nlohmannJson/include" -I"$CUDA_HOME/include" -I"$TRT_PACKAGE_DIR/include")
 L=("$TRT_LIB_DIR/libnvinfer.so.10" -L"$CUDA_HOME/lib64" -lcudart -Wl,-rpath,"$TRT_LIB_DIR:$CUDA_HOME/lib64")
-"$CUDA_HOME/bin/nvcc" -dlink -arch="${CUDA_ARCH:-sm_87}" -Xcompiler=-fPIC "$EDGELLM_CORE_LIB" "$EDGELLM_KERNEL_LIB" -o "$P/build/edgeDeviceLink.o"
-g++ -std=c++17 -O3 -fPIC -shared "$P/src/edgeBridge.cpp" -o "$P/build/lib/libcosyEdgeAppend.so" "${I[@]}" "$P/build/edgeDeviceLink.o" -Wl,--whole-archive "$EDGELLM_CORE_LIB" "$EDGELLM_KERNEL_LIB" -Wl,--no-whole-archive "${L[@]}" -L"$CUDA_HOME/lib64/stubs" -lcuda -lcudadevrt -lcudart_static -ldl -lrt -lpthread
+"$CUDA_HOME/bin/nvcc" -dlink -arch="${CUDA_ARCH:-sm_87}" -Xcompiler=-fPIC "$EDGELLM_KERNEL_LIB" -o "$P/build/edgeDeviceLink.o"
+g++ -std=c++17 -O3 -fPIC -shared "$P/src/edgeBridge.cpp" -o "$P/build/lib/libcosyEdgeAppend.so" "${I[@]}" "$P/build/edgeDeviceLink.o" -Wl,--whole-archive "$EDGELLM_CORE_LIB" -Wl,--no-whole-archive "$EDGELLM_KERNEL_LIB" "${L[@]}" -L"$CUDA_HOME/lib64/stubs" -lcuda -lcudadevrt -lcudart_static -ldl -lrt -lpthread
 if [[ "$EDGELLM_PLUGIN_PATH" != "$P/build/lib/libNvInfer_edgellm_plugin.so" ]]; then
   cp -- "$EDGELLM_PLUGIN_PATH" "$P/build/lib/libNvInfer_edgellm_plugin.so"
 fi
