@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "common/tensor.h"
 #include "profiling/layerProfiler.h"
-#include "runtime/legacy/llmEngineRunner.h"
+#include "runtime/config/llmEngineConfig.h"
+#include "runtime/exec/engineExecutor.h"
+#include "runtime/preprocess/stepPreparer.h"
+#include "runtime/state/pipelineIO.h"
+#include "runtime/state/sharedResources.h"
+#include "runtime/state/externalWeightManager.h"
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <iomanip>
@@ -53,14 +58,23 @@ std::string jsonEscape(std::string const& value)
 
 struct Bridge
 {
-    std::unique_ptr<rt::LLMEngineRunner> runner;
+    rt::LLMEngineConfig config;
+    // Execution context must be destroyed before its backing memory and bindings.
+    rt::Tensor contextMemory;
+    std::unique_ptr<rt::SharedResources> resources;
+    std::unique_ptr<rt::PipelineIO> io;
+    rt::TensorMap tensorMap;
+    std::unique_ptr<rt::StepPreparer> preparer;
+    std::unique_ptr<rt::EngineExecutor> executor;
     bool active{false};
     bool poisoned{false};
     int position{0};
     cudaStream_t sessionStream{};
-    rt::Tensor contextMemory;
     rt::Tensor reuseLengths{rt::Coords{1}, rt::DeviceType::kCPU, nvinfer1::DataType::kINT32};
-    rt::Tensor contextLengths{rt::Coords{1}, rt::DeviceType::kCPU, nvinfer1::DataType::kINT32};
+    ~Bridge()
+    {
+        if (sessionStream) cudaStreamSynchronize(sessionStream);
+    }
 };
 } // namespace
 extern "C" char const* cvError()
@@ -110,14 +124,33 @@ extern "C" void* cvCreate(char const* enginePath, char const* configPath, void* 
         }
         auto bridge = std::make_unique<Bridge>();
         auto stream = static_cast<cudaStream_t>(streamPtr);
-        bridge->runner = std::make_unique<rt::LLMEngineRunner>(enginePath, configPath,
+        if (!enginePath || !configPath || !stream) throw std::runtime_error("Null engine/config/stream");
+        bridge->sessionStream = stream;
+        bridge->config = rt::parseEngineConfig(configPath);
+        auto const& config = bridge->config;
+        if (config.hiddenSize != 896 || config.outputVocabSize != 6564
+            || config.maxSupportedBatchSize != 1 || config.isSpecDecodeBase
+            || config.numLinearAttnLayers != 0 || config.numDeepstackFeatures != 0
+            || config.maxSupportedLoraRank != 0 || config.useTrtNativeOps
+            || config.ropeConfig.type == rt::RopeType::kMRope)
+            throw std::runtime_error("Owned CosyVoice runtime requires the batch-1 dense plugin engine (896/6564)");
+        bridge->executor = rt::EngineExecutor::createForLLM(enginePath, config);
+        rt::validateAgainstEngine(config, *bridge->executor, "cosyvoice");
+        bridge->resources = rt::SharedResources::createForLLM(config,
             std::unordered_map<std::string, std::string>{}, stream);
-        bridge->contextMemory = rt::Tensor(rt::Coords{bridge->runner->getRequiredContextMemorySize()},
-            rt::DeviceType::kGPU, nvinfer1::DataType::kINT8);
-        if (!bridge->runner->setContextMemory(bridge->contextMemory))
-        {
+        bridge->io = std::make_unique<rt::PipelineIO>(rt::PipelineIO::createForLLM(config, stream));
+        bridge->resources->externalWeightManager->load(std::filesystem::path(enginePath).parent_path(), configPath, stream);
+        bridge->resources->externalWeightManager->validateAgainstEngine(*bridge->executor, "cosyvoice");
+        rt::buildTensorMap(bridge->tensorMap, *bridge->io, *bridge->resources, config, 0);
+        bridge->resources->externalWeightManager->registerTensorMapEntries(bridge->tensorMap);
+        bridge->preparer = std::make_unique<rt::StepPreparer>(config);
+        bridge->contextMemory = rt::Tensor(rt::Coords{bridge->executor->getRequiredContextMemorySize()},
+            rt::DeviceType::kGPU, nvinfer1::DataType::kUINT8);
+        if (!bridge->executor->setContextMemory(bridge->contextMemory))
             throw std::runtime_error("Cannot bind execution memory");
-        }
+        auto const error = cudaStreamSynchronize(stream);
+        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+        lastError.clear();
         return bridge.release();
     }
     catch (std::exception const& error)
@@ -130,14 +163,18 @@ extern "C" void* cvCreate(char const* enginePath, char const* configPath, void* 
 extern "C" int cvSessionStart(void* handle, void* streamPtr)
 {
     try {
+        if (!handle || !streamPtr) throw std::runtime_error("Null session/stream");
         auto& b = *static_cast<Bridge*>(handle);
         auto stream = static_cast<cudaStream_t>(streamPtr);
-        // Complete old work before reusing the host length storage or changing streams.
-        if (b.active) { auto e = cudaStreamSynchronize(b.sessionStream);
-            if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+        b.active = false;
+        b.poisoned = true;
+        // Initialization and any failed append may also have pending device work.
+        auto e = cudaStreamSynchronize(b.sessionStream);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        b.sessionStream = stream;
         b.reuseLengths.dataPointer<int32_t>()[0] = 0;
-        b.runner->getCacheManager().resetForNewSequences(b.reuseLengths, stream);
-        auto e = cudaStreamSynchronize(stream);
+        b.resources->cacheManagers[0]->resetForNewSequences(b.reuseLengths, stream);
+        e = cudaStreamSynchronize(stream);
         if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         b.position = 0; b.active = true; b.poisoned = false; b.sessionStream = stream;
         lastError.clear(); return 0;
@@ -146,30 +183,44 @@ extern "C" int cvSessionStart(void* handle, void* streamPtr)
 extern "C" int cvAppendEmbeddings(void* handle, void* embeddings, int length,
     void* logits, void* streamPtr)
 {
+    if (!handle) { lastError = "Null session"; return -1; }
     auto& b = *static_cast<Bridge*>(handle);
     bool executing = false;
     try {
-        auto c = b.runner->getEngineConfig();
+        auto const& c = b.config;
         auto stream = static_cast<cudaStream_t>(streamPtr);
         if (!b.active || b.poisoned) throw std::runtime_error("Session not started or poisoned; restart required");
         if (stream != b.sessionStream) throw std::runtime_error("Session stream mismatch");
         if (!embeddings || !logits) throw std::runtime_error("Null input/output");
         if (length < 1 || length > c.maxSupportedInputLength) throw std::runtime_error("Input length out of bounds");
         if (length > c.maxKVCacheCapacity - b.position) throw std::runtime_error("KV capacity exceeded");
-        rt::Tensor input(embeddings, rt::Coords{1,length,c.hiddenSize}, rt::DeviceType::kGPU,nvinfer1::DataType::kHALF);
-        rt::Tensor output(logits,rt::Coords{1,c.outputVocabSize},rt::DeviceType::kGPU,nvinfer1::DataType::kFLOAT);
+        auto& io = *b.io;
+        auto& cache = *b.resources->cacheManagers[0];
+        if (!io.inputsEmbeds.reshape({1, length, c.hiddenSize})
+            || !io.outputLogits.reshape({1, c.outputVocabSize})
+            || !io.outputHiddenStates.reshape({1, length, c.hiddenSize})
+            || !io.hostContextLengths.reshape({1}))
+            throw std::runtime_error("Cannot reshape append tensors");
         executing = true;
-        bool ok;
-        if (length == 1) {
-            ok = b.runner->executeVanillaDecodingStep(input,output,std::nullopt,stream);
-        } else {
-            // Length means NEW query rows, not cumulative length. The SDK binds
-            // its current KV length as start index and adds query length on commit.
-            b.contextLengths.dataPointer<int32_t>()[0] = length;
-            ok = b.runner->executePrefillStep(input,b.contextLengths,{},output,std::nullopt,stream);
-        }
-        auto e = cudaStreamSynchronize(stream);
-        if (!ok || e != cudaSuccess) throw std::runtime_error("Append execution failed");
+        auto e = cudaMemcpyAsync(io.inputsEmbeds.rawPointer(), embeddings,
+            static_cast<size_t>(length) * c.hiddenSize * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        // Initial single-row warmup is prefill, not decode with an empty KV cache.
+        bool const decode = length == 1 && b.position != 0;
+        io.hostContextLengths.dataPointer<int32_t>()[0] = length;
+        b.preparer->prepare(decode ? rt::InferencePhase::kDecode : rt::InferencePhase::kPrefill,
+            1, cache, io, stream);
+        auto const dims = decode ? c.decodeDims(1) : c.prefillDims(1, length, cache.getKVCacheAllEmpty());
+        if (!b.executor->prepare(decode ? 1 : 0, dims, b.tensorMap, stream)
+            || !b.executor->execute(stream)) throw std::runtime_error("Append execution failed");
+        // Prefill contextLengths holds the NEW row count; decode commits a scalar 1.
+        if (decode) cache.commitSequenceLength(1, stream);
+        else cache.commitSequenceLength(io.contextLengths, stream);
+        e = cudaMemcpyAsync(logits, io.outputLogits.rawPointer(),
+            static_cast<size_t>(c.outputVocabSize) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        e = cudaStreamSynchronize(stream);
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         b.position += length; lastError.clear(); return 0;
     } catch (std::exception const& e) {
         if (executing) b.poisoned = true;
@@ -179,10 +230,11 @@ extern "C" int cvAppendEmbeddings(void* handle, void* embeddings, int length,
 extern "C" int cvSessionLength(void* handle, void* streamPtr)
 {
     try {
+        if (!handle) throw std::runtime_error("Null session");
         auto& b = *static_cast<Bridge*>(handle);
         if (!b.active || b.poisoned || streamPtr != b.sessionStream) throw std::runtime_error("Invalid session");
         int actual=-1;
-        auto& lengths = b.runner->getCacheManager().getKVCacheLengths();
+        auto& lengths = b.resources->cacheManagers[0]->getKVCacheLengths();
         auto e = cudaMemcpyAsync(&actual,lengths.rawPointer(),sizeof(actual),cudaMemcpyDeviceToHost,b.sessionStream);
         if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
         e = cudaStreamSynchronize(b.sessionStream);

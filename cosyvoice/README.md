@@ -4,16 +4,18 @@
 
 ## 构建（目标设备）
 
-需要 CMake >= 3.20、兼容的 CUDA/TensorRT 开发环境，以及 Edge-LLM SDK 源码和该源码对应的已编译 kernels/plugin。脚本自动定位仓库同级的 SDK；SDK 在其他位置时，只需在 `tools/env.sh` 中设置一次 `LLM_SDK_DIR`。
+需要 CMake >= 3.20、兼容的 CUDA/TensorRT 开发环境，以及 Jetson 当前使用的 NVIDIA Edge-LLM SDK commit `f9cc74623d95d7acf1addab6026b9d410ba81f52`（含子模块）。脚本检查版本但不会切换或修改 SDK。SDK 默认在仓库同级；其他位置只需在 `tools/env.sh` 中设置一次 `LLM_SDK_DIR`。
 
 ```bash
 cd /path/to/speech_system
 bash cosyvoice/tools/build.sh
 ```
 
-构建直接编译 SDK runtime 源码（保留 legacy `LLMEngineRunner`）与 CosyVoice bridge，仅链接 `libedgellmKernels.a`；不再链接重叠的 Core 静态库。CUDA device link 交给 CMake 处理，不修改或重编共享 SDK 的 kernel/plugin。首次会编译 runtime 源码，后续增量构建。
+CosyVoice 自有 append runtime 复用 SDK 的 `EngineExecutor`、`SharedResources`、`PipelineIO`、`StepPreparer` 和 KV 提交逻辑，不再使用 legacy runner。原有 mmap embedding 查表、speech token 采样和增量输入不变；不会等待完整文本才生成。
 
-默认从同一个 SDK `build/` 目录读取 `cpp/libedgellmKernels.a` 和插件。可选覆盖：`COSYVOICE_SDK_BUILD_DIR`、`EDGELLM_KERNEL_LIB`、`EDGELLM_PLUGIN_PATH`、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_HOME`。Jetson 默认 `CUDA_ARCH=sm_87`、`JOBS=2`；其他 GPU 需指定对应架构。产物仍位于 `cosyvoice/build/bin/` 和 `cosyvoice/build/lib/`。SDK 源码必须与 kernels/plugin 一致，路径存在不代表版本兼容。
+与 Qwen 一样，首次在 `cosyvoice/build/edgellm-sdk/` 单独编译匹配的 kernels/plugin，并设置 `ENABLE_CUTE_DSL=OFF`，避免把外部 SDK build 中启用 CuTe DSL 的 kernels archive 与缺失的 MLIR 实现混用。随后编译 append runtime 和 worker；后续为增量构建。不会修改共享 SDK 源码或其已有 build，不链接 Core 静态库。**这会编译 SDK kernels/plugin，但不重建模型 engine。**
+
+Jetson 默认 `CUDA_ARCH=sm_87`、`JOBS=2`；产物仍位于 `cosyvoice/build/bin/` 和 `cosyvoice/build/lib/`。当前 adapter 针对 batch-1、896 hidden / 6564 logits 的 dense plugin engine；其他架构明确拒绝。新 runtime 尚需 Jetson 编译及真实 engine 的 append/reset/cancel 验证。
 
 程序和插件生成在 `cosyvoice/build/`；模型与 engine 放在 `models/cosyvoice/`。所有 engine 必须与目标设备、CUDA 和 TensorRT 版本匹配；工作站 engine 不保证能在 Jetson 使用。
 

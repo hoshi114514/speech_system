@@ -25,7 +25,7 @@ if [[ -z "${TRT_LIB_DIR:-}" ]]; then
 fi
 export TRT_LIB_DIR
 if [[ -n "$LLM_SDK_DIR" ]]; then
-    export COSYVOICE_SDK_BUILD_DIR="${COSYVOICE_SDK_BUILD_DIR:-$LLM_SDK_DIR/build}"
+    export COSYVOICE_SDK_BUILD_DIR="${COSYVOICE_SDK_BUILD_DIR:-$P/build/edgellm-sdk}"
     export EDGELLM_KERNEL_LIB="${EDGELLM_KERNEL_LIB:-$COSYVOICE_SDK_BUILD_DIR/cpp/libedgellmKernels.a}"
     if [[ -z "${EDGELLM_PLUGIN_PATH:-}" ]]; then
         EDGELLM_PLUGIN_PATH="$COSYVOICE_SDK_BUILD_DIR/libNvInfer_edgellm_plugin.so"

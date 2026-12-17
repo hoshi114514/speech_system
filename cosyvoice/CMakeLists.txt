@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.20)
 project(cosyvoice_native LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
@@ -7,8 +9,8 @@ find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 
 foreach(required IN ITEMS
-    "${LLM_SDK_DIR}/cpp/runtime/legacy/llmEngineRunner.cpp"
-    "${LLM_SDK_DIR}/cpp/runtime/legacy/llmEngineRunner.h"
+    "${LLM_SDK_DIR}/cpp/runtime/exec/engineExecutor.cpp"
+    "${LLM_SDK_DIR}/cpp/runtime/preprocess/stepPreparer.h"
     "${LLM_SDK_DIR}/3rdParty/nlohmannJson/include/nlohmann/json.hpp"
     "${EDGELLM_KERNEL_LIB}" "${EDGELLM_PLUGIN_PATH}")
     if(NOT EXISTS "${required}")
@@ -21,9 +23,7 @@ find_path(TRT_INCLUDE_DIR NvInfer.h
 find_library(TRT_LIBRARY NAMES nvinfer libnvinfer.so.10
     HINTS "${TRT_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
 
-# Follow qwen/runtime's source-build approach, but retain the legacy runner
-# used by edgeBridge. SDK kernels are supplied exactly once by the archive.
-# Do not compile SDK kernel sources again or link the overlapping Core archive.
+# SDK kernels are supplied once, using the same kernels-only build as Qwen.
 file(GLOB_RECURSE SDK_CPP CONFIGURE_DEPENDS
     "${LLM_SDK_DIR}/cpp/common/*.cpp"
     "${LLM_SDK_DIR}/cpp/runtime/*.cpp"
@@ -33,7 +33,7 @@ file(GLOB_RECURSE SDK_CPP CONFIGURE_DEPENDS
     "${LLM_SDK_DIR}/cpp/action/*.cpp"
     "${LLM_SDK_DIR}/cpp/profiling/*.cpp")
 file(GLOB SAMPLER_CU CONFIGURE_DEPENDS "${LLM_SDK_DIR}/cpp/sampler/*.cu")
-list(FILTER SDK_CPP EXCLUDE REGEX "qwen3OmniTTSRuntime.cpp$")
+list(FILTER SDK_CPP EXCLUDE REGEX "/legacy/|qwen3OmniTTSRuntime.cpp$")
 
 add_library(edgellm_kernels STATIC IMPORTED)
 set_target_properties(edgellm_kernels PROPERTIES
@@ -49,7 +49,9 @@ target_compile_options(cosyEdgeAppend PRIVATE
 target_link_libraries(cosyEdgeAppend PRIVATE edgellm_kernels "${TRT_LIBRARY}"
     CUDA::cudart CUDA::cuda_driver Threads::Threads ${CMAKE_DL_LIBS})
 target_link_options(cosyEdgeAppend PRIVATE
-    -Wl,-z,defs -Wl,--exclude-libs,ALL -Wl,-Bsymbolic)
+    -Wl,-z,defs -Wl,--exclude-libs,ALL -Wl,-Bsymbolic
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+set_property(TARGET cosyEdgeAppend APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
 set_target_properties(cosyEdgeAppend PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build/lib"
