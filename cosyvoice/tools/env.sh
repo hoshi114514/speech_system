@@ -27,7 +27,9 @@ export TRT_LIB_DIR
 
 if [[ -n "$LLM_SDK_DIR" ]]; then
     CORE_LIB="$(find_first libedgellmCore.a "$LLM_SDK_DIR")"
+    KERNEL_LIB="$(find_first libedgellmKernels.a "$LLM_SDK_DIR")"
     export EDGELLM_CORE_LIB="${EDGELLM_CORE_LIB:-$CORE_LIB}"
+    export EDGELLM_KERNEL_LIB="${EDGELLM_KERNEL_LIB:-$KERNEL_LIB}"
     if [[ -z "${EDGELLM_PLUGIN_PATH:-}" ]]; then
         for candidate in "$LLM_SDK_DIR/build/libNvInfer_edgellm_plugin.so" "$LLM_SDK_DIR/build/libNvInfer_edgellm_plugin.so.1"; do
             if [[ -f "$candidate" ]]; then EDGELLM_PLUGIN_PATH="$candidate"; break; fi
