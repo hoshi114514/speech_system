@@ -19,7 +19,17 @@ Jetson 默认 `CUDA_ARCH=sm_87`、`JOBS=2`；产物仍位于 `cosyvoice/build/bi
 
 程序和插件生成在 `cosyvoice/build/`；模型与 engine 放在 `models/cosyvoice/`。所有 engine 必须与目标设备、CUDA 和 TensorRT 版本匹配；工作站 engine 不保证能在 Jetson 使用。
 
-## 配置与启动
+## 本地推理（不需要 WebSocket，不加载 Qwen）
+
+```bash
+bash cosyvoice/tools/infer.sh '你好，这是语音合成测试。' --output response.wav
+# 多个参数作为依次发送的文本增量，不额外插入空格
+bash cosyvoice/tools/infer.sh '你好，' '这是流式语音合成测试。' --output streaming.wav
+```
+
+使用当前 Python 环境，只依赖标准库和已构建的 native workers；自动设置动态库路径。输出为 24 kHz 单声道 WAV，拒绝覆盖已有文件；默认超时 180 秒，可用 `--timeout` 修改。进程退出会关闭本次启动的 worker，不播放音频。失败可能留下空输出文件，不能当作成功音频。
+
+## WebSocket 配置与启动（可选）
 
 默认配置 `cosyvoice/config/runtime.json`，默认模型 `models/cosyvoice/`。模型目录按配置相对路径解析。只有目录布局不同才需要覆盖 `COSYVOICE_MODEL_DIR`；配置或插件需覆盖时分别用 `COSYVOICE_CONFIG`、`EDGELLM_PLUGIN_PATH`。
 
