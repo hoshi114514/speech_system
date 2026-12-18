@@ -40,7 +40,17 @@ public:
     void reset(const std::vector<int>&pt={},const std::vector<int>&ps={}) {
         require(cvSessionStart(edge,stream)==0,cvError());
         pending={{'l',0}};textCache.clear();promptSpeech.clear();
-        for(int id:pt)pending.push_back({'t',id});for(int id:ps)pending.push_back({'s',id});
+        require(!pt.empty()||ps.empty(),"Reference speech requires reference text");
+        // Reference-only adaptive interleaving. Every text/speech row is used
+        // once, in order; never borrow new user text to complete the reference.
+        size_t previous=0;
+        for(size_t begin=0;begin<pt.size();begin+=5){
+            const size_t end=std::min(begin+5,pt.size());
+            const size_t stop=end*ps.size()/pt.size();
+            for(size_t i=begin;i<end;i++)pending.push_back({'t',pt[i]});
+            for(size_t i=previous;i<stop;i++)pending.push_back({'s',ps[i]});
+            previous=stop;
+        }
         history.clear();events.clear();committed.clear();bytes.clear();forced.clear();forcedIndex=0;
         rng.seed(12345);nextFill=15;position=0;calls=0;cancelled=false;ended=done=waiting=false;
         start=std::chrono::steady_clock::now();event("reset");
@@ -100,11 +110,19 @@ public:
         textCache.insert(textCache.end(),ids.begin(),ids.end());event("text_ids",{{"ids",ids}});
         while(!promptSpeech.empty()&&textCache.size()>=5){appendText(5);for(int n=0;n<15&&!promptSpeech.empty();n++){pending.push_back({'s',promptSpeech.front()});promptSpeech.pop_front();}}
         if(!promptSpeech.empty())return;
-        if((!history.empty()&&history.back()==FILL)||(history.empty()&&(pending.empty()||pending.size()==1||position==0))){
-            if(textCache.size()<5){waiting=true;return;}
-            if(!history.empty()&&history.back()==FILL)pending.clear();appendText(5);
+        // A network message may contain several text groups. Drain all complete
+        // groups now: FILL waits for text, not for another pushTokens() call.
+        while(!done&&!cancelled){
+            if((!history.empty()&&history.back()==FILL)||(history.empty()&&(pending.empty()||pending.size()==1||position==0))){
+                if(textCache.size()<5){waiting=true;return;}
+                if(!history.empty()&&history.back()==FILL)pending.clear();
+                appendText(5);
+            }
+            waiting=false;decode(false);
+            if(done||cancelled)return;
+            // decode(false) returns at FILL; iterate even if the queue is empty
+            // so the normal waiting state is set consistently.
         }
-        waiting=false;decode(false);
     }
     // Encode each complete received chunk independently, matching frontend.py.
     // Only an incomplete UTF-8 scalar may wait for a later raw stdin read.

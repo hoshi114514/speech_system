@@ -23,7 +23,18 @@ if [[ "$(uname -m)" == aarch64 ]]; then
     [[ "$ARCH" == 87 ]] || { printf 'This unified native build supports Orin sm87 on aarch64.\n' >&2; exit 1; }
     PLATFORM+=(-DEMBEDDED_TARGET=jetson-orin)
 fi
-for file in "$CUDA_HOME/bin/nvcc" "$TRT_PACKAGE_DIR/include/NvInfer.h" \
+# TensorRT tarballs use include/; JetPack packages use include/aarch64-linux-gnu/.
+TRT_INCLUDE_DIR="${TRT_INCLUDE_DIR:-}"
+if [[ -z "$TRT_INCLUDE_DIR" ]]; then
+    for candidate in "$TRT_PACKAGE_DIR/include" "$TRT_PACKAGE_DIR/include/$(uname -m)-linux-gnu"; do
+        if [[ -f "$candidate/NvInfer.h" ]]; then TRT_INCLUDE_DIR="$candidate"; break; fi
+    done
+fi
+if [[ -z "$TRT_INCLUDE_DIR" || ! -f "$TRT_INCLUDE_DIR/NvInfer.h" ]]; then
+    printf 'TensorRT headers missing under %s/include{,/platform-linux-gnu}; set TRT_INCLUDE_DIR to the directory containing NvInfer.h.\n' "$TRT_PACKAGE_DIR" >&2
+    exit 1
+fi
+for file in "$CUDA_HOME/bin/nvcc" "$TRT_INCLUDE_DIR/NvInfer.h" "$TRT_INCLUDE_DIR/NvOnnxParser.h" \
     "$TRT_LIB_DIR/libnvinfer.so.10" "$TRT_LIB_DIR/libnvonnxparser.so.10"; do
     [[ -f "$file" ]] || { printf 'Missing toolchain input: %s\n' "$file" >&2; exit 1; }
 done
@@ -35,6 +46,7 @@ cmake -S "$LLM_SDK_DIR" -B "$COSYVOICE_SDK_BUILD_DIR" \
     -DAARCH64_BUILD=OFF -DCMAKE_CUDA_ARCHITECTURES="$ARCH" "${PLATFORM[@]}" \
     -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCUDA_DIR="$CUDA_HOME" \
     -DCUDA_CTK_VERSION="$CUDA_CTK_VERSION" -DTRT_PACKAGE_DIR="$TRT_PACKAGE_DIR" \
+    -DTensorRT_INCLUDE_DIR="$TRT_INCLUDE_DIR" -DTensorRT_OnnxParser_INCLUDE_DIR="$TRT_INCLUDE_DIR" \
     -DTensorRT_LIBRARY="$TRT_LIB_DIR/libnvinfer.so.10" \
     -DTensorRT_OnnxParser_LIBRARY="$TRT_LIB_DIR/libnvonnxparser.so.10" \
     -DPython3_EXECUTABLE="$PYTHON" -DENABLE_CUTE_DSL=OFF \
@@ -45,7 +57,7 @@ cmake -S "$P" -B "$P/build/cmake" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
     -DCUDAToolkit_ROOT="$CUDA_HOME" -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
     -DLLM_SDK_DIR="$LLM_SDK_DIR" -DTRT_PACKAGE_DIR="$TRT_PACKAGE_DIR" \
-    -DTRT_LIB_DIR="$TRT_LIB_DIR" -DEDGELLM_KERNEL_LIB="$EDGELLM_KERNEL_LIB" \
+    -DTRT_LIB_DIR="$TRT_LIB_DIR" -DTRT_INCLUDE_DIR="$TRT_INCLUDE_DIR" -DEDGELLM_KERNEL_LIB="$EDGELLM_KERNEL_LIB" \
     -DEDGELLM_PLUGIN_PATH="$COSYVOICE_SDK_BUILD_DIR/libNvInfer_edgellm_plugin.so"
 cmake --build "$P/build/cmake" --parallel "${JOBS:-2}"
 "$PYTHON" "$P/tools/artifacts.py" record-build --arch "$ARCH"

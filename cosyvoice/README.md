@@ -127,7 +127,9 @@ TTS_URI=ws://127.0.0.1:8771/tts "$PYTHON" "$COMPONENT/tools/test_protocol.py"
 
 `check_live.py` 只信号自己创建的 session/process group，finally 清理 worker，使用空闲 loopback 端口，不停止用户服务。GPU 内存不足应停止并记录 blocker。`results/{native-smoke.json,smoke.json,*.wav}` 和 `build/smoke-server.log` 是实跑后证据；文件缺失就不能称通过。性能记录不保证板端指标，用户听测未确认不能称主观音质已通过。
 
-算法保持：独立参考前缀预填、同 KV text/token 双流、4 步 cosine、首 12+3 / 后 25+3、完整参考与历史 Mel cond、HiFT cache、背压/取消复用。未为了本轮移植更改 `acoustic.cpp` 的 CPU float update 或加入无关优化。
+算法：参考文本每组最多5个，参考语音按累计比例 `floor(text_end * speech_length / text_length)` 分配，所有参考 token 保序且只输入一次。当前15文本/87语音为5/29、5/29、5/29；预填全部参考后，新内容仍按5/15，nextFill从15开始。参考语音非空但参考文字为空时明确报错。空参考仅用于无条件输入/预热。采样seed暂保持12345；自适应排列在个别句子/seed下曾出现起始笑声，不承诺任意参考音质。
+
+修复文本缓冲消费：每次FILL后持续处理缓冲中全部完整5-token组，不依赖下一条网络消息推动；不足5个时才等待，text_end处理余量。相同文本ID在整段/5个一组/逐token输入时已做forward及输出ID一致性验证（不等于任意字符串分块的tokenizer结果一致）。其余保持同 KV text/token 双流、4步cosine、首12+3/后25+3、完整参考与历史Mel cond、HiFT cache及取消复用。变更后已重编译并通过check_live文本/token/取消复用；无需重建engine。
 
 ## 5. 离线导出与同步边界
 
