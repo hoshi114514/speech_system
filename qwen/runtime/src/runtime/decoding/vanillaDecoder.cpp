@@ -19,6 +19,7 @@
 #include "common/checkMacros.h"
 #include "common/cudaUtils.h"
 #include "common/logger.h"
+#include "runtime/qwenSampling.h"
 #include "kernels/embeddingKernels/embeddingKernels.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
@@ -114,7 +115,7 @@ bool VanillaDecoder::decodeStep(DecodingInferenceContext& context)
         SamplingParams params(activeBatchSize, mRuntime.deployment.base.outputVocabSize, context.temperature,
             static_cast<int32_t>(context.topK), context.topP);
         topKtopPSamplingFromLogits(mRuntime.base.pipelineIO.outputLogits, mRuntime.sampling.indices, params,
-            mRuntime.sampling.workspace, context.stream);
+            mRuntime.sampling.workspace, context.stream, nextQwenSamplingSeed(), 0);
     }
     else
     {

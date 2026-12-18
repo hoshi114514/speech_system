@@ -26,8 +26,6 @@ export TRT_LIB_DIR
 # No search for old SDKs, plugins or cores. All non-system artifacts are owned here.
 export COSYVOICE_SDK_BUILD_DIR="$P/build/edgellm-sdk"
 export EDGELLM_KERNEL_LIB="$COSYVOICE_SDK_BUILD_DIR/cpp/libedgellmKernels.a"
-# Native workers resolve their plugin from runtime.json; do not overwrite
-# Qwen's SDK environment in a shared launching shell.
-export COSYVOICE_PLUGIN_PATH="${COSYVOICE_PLUGIN_PATH:-$P/build/lib/libNvInfer_edgellm_plugin.so}"
+export EDGELLM_PLUGIN_PATH="$P/build/lib/libNvInfer_edgellm_plugin.so"
 export LD_LIBRARY_PATH="$P/build/lib:$TRT_LIB_DIR:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4

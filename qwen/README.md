@@ -24,7 +24,13 @@ bash qwen/run_chat.sh --max-new-tokens 64 '塔菲你好'
 bash qwen/run_chat.sh  # 交互模式，输入 /quit 退出
 ```
 
-默认使用 `qwen/persona.md`、CUDA Graph 和 owned `_qwen_runtime`；同一模型对象可连续生成，不保存隐式对话历史。Python 环境需有脚本所需依赖，WebSocket 模式另需 `websockets`。
+默认使用 `qwen/persona.md`、CUDA Graph、mmap embedding 和 owned `_qwen_runtime`。启动时使用 native tokenizer 的原生 chat template 预计算 system 前缀，保留在**已有的 active KV allocation** 中，不复制另一份 persona/4096-token GPU cache；`persona_cache_tokens`、`persona_warmup_seconds`、`persona_cache_gpu_bytes`（额外 snapshot bytes，当前为 0）可查看启动开销。`last_prefill_metrics` 提供上一请求 `reused_tokens` / `computed_tokens`。日志不输出 persona 原文；也不创建磁盘 KV 文件。前缀仍占用 engine 上下文容量。
+
+同一 `EdgeLLM` 对象默认保留多轮历史，仅正常 EOS 回复提交完整 user/assistant 轮；取消、提前关闭迭代器、长度截断和异常不提交。每次通过 native tokenizer 统计真实 chat-template token 数，输入不超过 `max_input_len`，输入+输出预算不超过 KV 容量；超限删除最旧完整轮，固定 system 不删，当前单条过长则拒绝。`reset()` / `clear_history()` 清空默认会话；`session = model.new_session()` 和 `generate(..., history=session)` / `stream_generate(..., history=session)` 用于独立会话，`reset(session)` 清空指定会话。WebSocket 自动按连接创建独立会话，`request_id` 仅用于请求关联。
+
+native 只记录已实际写入 KV 的 token（不包含最后一个尚未 decode 的采样 token），下一请求精确匹配 token 最长公共前缀并原位复用，仅 prefill 后缀。至少重算最后 2 token 以避开当前 executor 的单 token prefill/decode CUDA Graph key 碰撞（不是零重算）；单 token 输入在 plugin engine 上禁用复用，用 empty-cache 的独立 binding 分支。会话切换/裁剪后仅复用仍完全相同的前缀，不移动旧 KV 或错用旧 RoPE 位置；一个 active buffer 并不等于给每个会话保留整份 GPU KV。所有 CUDA 操作串行，流式调用提前退出时必须 `iterator.close()`。当前原位缓存限定 batch=1、vanilla、纯文本、full-attention 模型。
+
+独立请求兼容模式用 `EdgeLLM(history=False)` 或每次传 `history=False`；完全关闭 active KV 复用和启动 persona prewarm 用 `EdgeLLM(cache_persona=False)`（多轮文本历史仍可独立开启）。persona 在构造时读取，修改后需创建新对象/重启。WebSocket 模式另需 `websockets`。
 
 ## WebSocket 模式（可选）
 

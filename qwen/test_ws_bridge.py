@@ -139,6 +139,31 @@ async def main():
                 while bridge.active:
                     await asyncio.sleep(.01)
             mode = 'normal'
+            # Connection-scoped history, never global model history or request_id.
+            async def chat(ws, text, rid):
+                await ws.send(json.dumps({'op': 'start', 'request_id': rid, 'text': text,
+                                          'top_k': 1, 'max_new_tokens': 128}))
+                answer = []
+                while True:
+                    raw = await asyncio.wait_for(ws.recv(), 90)
+                    if isinstance(raw, bytes):
+                        continue
+                    event = json.loads(raw)
+                    if event['type'] == 'text_delta':
+                        answer.append(event['text'])
+                    elif event['type'] == 'error':
+                        raise AssertionError(event)
+                    elif event['type'] == 'done':
+                        return ''.join(answer)
+
+            async with client.connect(url) as first_session, client.connect(url) as second_session:
+                await chat(first_session, '记住：我的秘密代号是蓝鲸7429。只回复“记住了”。', 'same-id')
+                remembered = await chat(first_session, '我的秘密代号是什么？只回答代号。', 'followup-id')
+                isolated = await chat(second_session, '我的秘密代号是什么？只回答代号。', 'same-id')
+                assert '7429' in remembered, remembered
+                assert '7429' not in isolated, isolated
+                print(json.dumps({'test': 'ws_session_isolation', 'remembered': remembered,
+                                  'isolated': isolated}, ensure_ascii=False), flush=True)
             async with client.connect(url) as disconnected:
                 await disconnected.send(json.dumps({'op': 'start', 'request_id': 'disconnect',
                                                      'text': '详细介绍中国历史', 'max_new_tokens': 1024}))

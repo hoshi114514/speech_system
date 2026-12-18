@@ -20,7 +20,7 @@ requests = ["你好，请用一句话介绍自己。", "一加一等于几？", 
 results = {"platform": os.environ.get("QWEN_PLATFORM", "auto"), "cuda_graph": True,
            "mmap_embedding": os.environ.get("EDGELLM_MMAP_EMBEDDING"), "timings": []}
 load_start = time.monotonic()
-with EdgeLLM(args.model, capture_cuda_graph=True) as llm:
+with EdgeLLM(args.model, capture_cuda_graph=True, history=False) as llm:
     results["load_and_graph_seconds"] = time.monotonic() - load_start
     results["binding"] = llm._binding.__file__
     mapped_libraries = Path("/proc/self/maps").read_text()

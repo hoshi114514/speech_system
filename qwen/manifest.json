@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 2619,
-      "sha256": "f3a20935ccf535174ab83fcde87e0e207651a291b1a7fd33272a3a2581016876"
+      "bytes": 4776,
+      "sha256": "f7122a3f52f25b3198d9d81e2ea0b8c54db2b1f84be73a04b7f3ccf7946f08df"
     },
     {
       "path": "build_engine.sh",
@@ -23,18 +23,18 @@
     },
     {
       "path": "edge_llm.py",
-      "bytes": 8822,
-      "sha256": "97388500203800ec8ff44a9d6aa835c182df5082da4a61482e61c9f1abf882f0"
+      "bytes": 10741,
+      "sha256": "52329da358af6a23329c2709b79eec3c4054269ac9bd9e63d18427d57313be07"
     },
     {
       "path": "env.sh",
-      "bytes": 1396,
-      "sha256": "d12652aa2de60d20afe6966c15ef4c7626ed9f9dcbbc9f0b0e27229b48c1b1e1"
+      "bytes": 1390,
+      "sha256": "9b9bf817563c9d3fd34ad18d1252f655bced7efe9ae87cac20345fa0edf5403f"
     },
     {
       "path": "example_chat.py",
-      "bytes": 1955,
-      "sha256": "8aa1ef66694d9154419769c926b213df71b5f1b39d1d4bd9834cb8f1004cb0c4"
+      "bytes": 2388,
+      "sha256": "4f6a14f5fa359b5d7ccb96082a112ec7c854c41e300800aa5c83f45803a12306"
     },
     {
       "path": "example_ws_client.py",
@@ -78,13 +78,18 @@
     },
     {
       "path": "runtime/include/runtime/llmInferenceRuntime.h",
-      "bytes": 17082,
-      "sha256": "7d02ac6a84389d74dcc793d480537d251c2c5657047ab77ad2fad5fc4e18b63a"
+      "bytes": 17918,
+      "sha256": "e7cb034e879083a321aa00321a3d5a6f5db4d99836946c604fb91f97bb6b9e7d"
     },
     {
       "path": "runtime/include/runtime/llmRuntimeUtils.h",
       "bytes": 16149,
       "sha256": "afafb033ef6c310741111939140c5fbf31cd6936a83b525c90c2048929788448"
+    },
+    {
+      "path": "runtime/include/runtime/qwenSampling.h",
+      "bytes": 849,
+      "sha256": "64c7d5a031671eb420e9d0223e4d5c2c3b4cfe4d46626bb6454c976f6a1f3259"
     },
     {
       "path": "runtime/include/runtime/streaming.h",
@@ -93,18 +98,18 @@
     },
     {
       "path": "runtime/src/qwenBinding.cpp",
-      "bytes": 18202,
-      "sha256": "da8d1088780a1bab41045926392631adf1d65426a08847eccd266fa100b1f226"
+      "bytes": 19408,
+      "sha256": "422bcbe6d1d0e55dcb4dc2da44fd844258441a17bfded21db9f271aab9960bf3"
     },
     {
       "path": "runtime/src/runtime/decoding/vanillaDecoder.cpp",
-      "bytes": 6956,
-      "sha256": "ce52f311afc89c61ada417ad8945cb76b4f5c41de6fbc8fe729322e4cb8a7b35"
+      "bytes": 7017,
+      "sha256": "a9f1cac258dc9c131d0f4649947f0b919f8c0bc2c8a2ac68d42198f1cc87642a"
     },
     {
       "path": "runtime/src/runtime/llmInferenceRuntime.cpp",
-      "bytes": 78843,
-      "sha256": "6eef4b2b16ab906b3dc6f88f226b0ec2d141c400cc59a77daa206599310bf153"
+      "bytes": 84273,
+      "sha256": "aaaec6ac5754d66bed6937ba08349f7fc371ef1d2a0fb9a2fae791cf0ac35bad"
     },
     {
       "path": "runtime/src/runtime/llmRuntimeUtils.cpp",
@@ -123,13 +128,18 @@
     },
     {
       "path": "test_ws_bridge.py",
-      "bytes": 8253,
-      "sha256": "17c4ad75e64660b7fd757dba4189d6fa984285a6bfbb4097f04f852350c5eabe"
+      "bytes": 9860,
+      "sha256": "33791ac875f71c9e9d5599084b3f566dffb98d5e24c031c5f12882be270113f1"
+    },
+    {
+      "path": "tools/test_active_cache.py",
+      "bytes": 6136,
+      "sha256": "6f08594121b36135fca5a4280e123cfeb7d71e655679450c31b49eaf1d02e7a8"
     },
     {
       "path": "tools/test_owned_runtime.py",
-      "bytes": 4217,
-      "sha256": "6c474af930863093eeb351e6ba5f08e11fcfed2eafac9d51a98003f5c3200f64"
+      "bytes": 4232,
+      "sha256": "fa109883c2568ea54f0e65f902d3b81787894160eafe739a0498896e472017f0"
     },
     {
       "path": "tools/verify_package.py",
@@ -138,8 +148,8 @@
     },
     {
       "path": "ws_bridge.py",
-      "bytes": 17880,
-      "sha256": "f95716a9fee7ab12c837e7e05430029883c47977c4778c486d6b6539f7776505"
+      "bytes": 17969,
+      "sha256": "f4bb0acfef5b57f049e2d6ee819cfcdd5a7710c7714fdf014561641c8f351f16"
     }
   ]
 }

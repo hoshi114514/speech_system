@@ -121,6 +121,18 @@ public:
     bool genAndSaveSystemPromptKVCache(
         std::string const& prompt, std::string const& loraWeightsName, cudaStream_t stream);
 
+    // Native tokenizer formatting; prefill persona in active KV (no snapshot).
+    // Return {prefix tokens, additional GPU snapshot bytes (zero)}.
+    void enableActiveCache(bool enabled) { mActiveCacheEnabled = enabled; mActiveTokenIds.clear(); }
+    void invalidateActiveCache() { mActiveTokenIds.clear(); }
+    int64_t countInputTokens(std::vector<Message> const& messages);
+    std::pair<int64_t, int64_t> prewarmSystemMessage(std::string const& persona, cudaStream_t stream);
+
+    std::pair<int64_t, int64_t> getLastPrefillTokens() const noexcept
+    {
+        return mLastPrefillTokens;
+    }
+
     /*! \brief Set the random seed used when initializing the action diffusion noise trajectory
      *  \param seed Random seed value; has no effect if no action runner is loaded
      */
@@ -324,6 +336,10 @@ private:
     bool performBatchEvict(DecodingInferenceContext& context, DecodingStrategy& strategy);
 
     // Stage-specific metrics
+    bool mActiveCacheEnabled{false};
+    std::vector<int32_t> mActiveTokenIds; // IDs actually written into the existing active GPU KV buffer.
+    std::string mActiveLoraName;
+    std::pair<int64_t, int64_t> mLastPrefillTokens{0, 0};
     metrics::LLMPrefillMetrics mPrefillMetrics;
     metrics::SpecDecodeGenerationMetrics mSpecDecodeGenerationMetrics;
     metrics::LLMGenerationMetrics mGenerationMetrics; //!< Vanilla generation metrics (used when no spec-decode)

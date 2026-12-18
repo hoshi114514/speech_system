@@ -31,6 +31,7 @@
 #include "profiling/timer.h"
 #include "runtime/decoding/decoderRegistry.h"
 #include "runtime/llmRuntimeUtils.h"
+#include "runtime/qwenSampling.h"
 #include "sampler/sampling.h"
 #include <algorithm>
 #include <cmath>
@@ -786,6 +787,7 @@ bool LLMInferenceRuntime::handleRequest(LLMGenerationRequest const& request, LLM
         totalIterations += batchResult.actualIterations;
     }
 
+    mLastPrefillTokens = {totalReusedTokens, totalComputedTokens};
     mPrefillMetrics.recordRun(totalReusedTokens, totalComputedTokens);
     if (enableSpecDecode)
     {
@@ -829,6 +831,17 @@ bool LLMInferenceRuntime::handleRequest(LLMGenerationRequest const& request, LLM
             batchResult.tokenIds.begin() + (totalLength - genLength), batchResult.tokenIds.end());
         response.outputTexts[originalIdx] = mTokenizer->decode(response.outputIds[originalIdx], true);
         response.finishReasons[originalIdx] = batchResult.terminalReason;
+        if (mActiveCacheEnabled && request.requests.size() == 1 && !enableSpecDecode
+            && !supportsMultimodalInput && mDeployment.base.numLinearAttnLayers == 0)
+        {
+            // Prefill writes the input; each decode writes the previous sample. The final
+            // sampled token (EOS/length/cancel alike) has NOT been processed by the engine.
+            mActiveTokenIds = batchResult.rawBatchedInputIds;
+            if (response.outputIds[originalIdx].size() > 1)
+                mActiveTokenIds.insert(mActiveTokenIds.end(), response.outputIds[originalIdx].begin(),
+                    response.outputIds[originalIdx].end() - 1);
+            mActiveLoraName = loraWeightsName;
+        }
 
         // Trim this slot's own stop strings from its output text by delegating
         // to applyStopStringMatch with isFinal=true — single source of truth
@@ -1157,7 +1170,8 @@ bool LLMInferenceRuntime::runBaseModelPrefill(DecodingInferenceContext& context)
         SamplingParams params(activeBatchSize, mDeployment.base.outputVocabSize, context.temperature,
             static_cast<int32_t>(context.topK), context.topP);
         topKtopPSamplingFromLogits(
-            mPipelineIO->outputLogits, mSamplingIndices, params, mSamplingWorkspace, context.stream);
+            mPipelineIO->outputLogits, mSamplingIndices, params, mSamplingWorkspace, context.stream,
+            nextQwenSamplingSeed(), 0);
     }
     else
     {
@@ -1345,13 +1359,44 @@ bool LLMInferenceRuntime::setUpForPrefillExecution(DecodingInferenceContext& con
     context.tokenIds.clear();
     context.tokenIds.resize(activeBatchSize);
 
+    bool const activeEligible = mActiveCacheEnabled && activeBatchSize == 1 && !strategy.isSpeculative()
+        && mDeployment.base.numLinearAttnLayers == 0 && !mVisionRunner && !mAudioRunner && !mActionRunner;
+    if (mActiveCacheEnabled)
+    {
+        check::check(activeEligible, "Active cache supports batch-one vanilla text-only full-attention models");
+    }
     for (int32_t i = 0; i < activeBatchSize; ++i)
     {
+        if (activeEligible && mActiveLoraName == context.loraWeightsName)
+        {
+            size_t reuse = 0;
+            // Keep at least two prefill tokens. A one-token prefill has identical
+            // bindings to the captured decode graph, whose plugin context-length
+            // convention is different (absolute vs suffix length).
+            // Inputs shorter than two tokens deliberately reuse nothing. On this
+            // plugin engine an empty cache uses startIndexLen=0, unlike decode's
+            // startIndexLen=batch, so even n=1 cannot select the decode graph.
+            // Native-ops engines lack that sentinel; reject this unsupported edge.
+            check::check(batchedInputIds[i].size() > 1 || !mDeployment.base.useTrtNativeOps,
+                "One-token native-ops prefill is unsupported with active caching");
+            auto const limit = std::min(mActiveTokenIds.size(),
+                batchedInputIds[i].size() > 2 ? batchedInputIds[i].size() - 2 : size_t{0});
+            while (reuse < limit && mActiveTokenIds[reuse] == batchedInputIds[i][reuse]) ++reuse;
+            reuseKVCacheLengthsData[i] = static_cast<int32_t>(reuse);
+            context.tokenIds[i].assign(batchedInputIds[i].begin() + reuse, batchedInputIds[i].end());
+            context.effectivePrefillLengths[i] = static_cast<int32_t>(batchedInputIds[i].size() - reuse);
+            continue;
+        }
         auto const& prompt = context.systemPrompts[i];
         auto const promptKey = keySystemPromptWithLoraWeights(prompt, context.loraWeightsName);
         if (mSystemPromptKVCacheBase.count(promptKey) > 0)
         {
             auto& precachedKVCacheBase = mSystemPromptKVCacheBase[promptKey];
+            // Never restore mismatching BPE boundaries, even when the strings match.
+            check::check(precachedKVCacheBase.tokenizedPrompt.size() < batchedInputIds[i].size()
+                    && std::equal(precachedKVCacheBase.tokenizedPrompt.begin(),
+                        precachedKVCacheBase.tokenizedPrompt.end(), batchedInputIds[i].begin()),
+                "Cached system prefix token IDs do not match request; disable cache_persona.");
             auto const& kvCacheLayersBase = precachedKVCacheBase.kvCacheLayers;
             cacheMgrBase.restoreKVCache(kvCacheLayersBase, i, context.stream);
 
@@ -1404,6 +1449,7 @@ bool LLMInferenceRuntime::setUpForPrefillExecution(DecodingInferenceContext& con
         }
     }
 
+    mActiveTokenIds.clear(); // Any subsequent failure leaves no valid active-cache metadata.
     int32_t const maxInputLength
         = *std::max_element(context.effectivePrefillLengths.begin(), context.effectivePrefillLengths.end());
     if (maxInputLength > mDeployment.base.maxSupportedInputLength)
@@ -1526,6 +1572,50 @@ bool LLMInferenceRuntime::genAndSaveSystemPromptKVCache(DecodingInferenceContext
     LOG_DEBUG("System prompt KVCache saved for batch %d: {%s}", genAndSaveBatchIdx, prompt.c_str());
 
     return true;
+}
+
+int64_t LLMInferenceRuntime::countInputTokens(std::vector<Message> const& messages)
+{
+    LLMGenerationRequest::Request request;
+    request.messages = messages;
+    LLMGenerationRequest::FormattedRequest formatted;
+    check::check(mTokenizer->applyChatTemplate(request, formatted, true, true, false), "Chat template failed");
+    return static_cast<int64_t>(mTokenizer->encode(formatted.formattedCompleteRequest, false).size());
+}
+
+std::pair<int64_t, int64_t> LLMInferenceRuntime::prewarmSystemMessage(
+    std::string const& persona, cudaStream_t stream)
+{
+    if (persona.empty()) return {0, 0};
+    LLMGenerationRequest::Request request;
+    Message message;
+    message.role = "system";
+    Message::MessageContent content;
+    content.type = "text";
+    content.content = persona;
+    message.contents.push_back(content);
+    request.messages.push_back(message);
+    LLMGenerationRequest::FormattedRequest formatted;
+    check::check(mTokenizer->applyChatTemplate(request, formatted, true, true, false), "Chat template failed");
+    auto const& prefix = formatted.formattedSystemPrompt;
+    auto const ids = mTokenizer->encode(prefix, true);
+    auto const completeIds = mTokenizer->encode(formatted.formattedCompleteRequest, false);
+    check::check(ids.size() < completeIds.size() && std::equal(ids.begin(), ids.end(), completeIds.begin()),
+        "System prefix token boundary is unsafe for this tokenizer; disable cache_persona.");
+    check::check(mActiveCacheEnabled && !hasDraftModel() && mDeployment.base.numLinearAttnLayers == 0
+        && !mVisionRunner && !mAudioRunner && !mActionRunner,
+        "Active cache supports batch-one vanilla text-only full-attention models");
+    DecodingInferenceContext context;
+    context.initialize(1, 1, std::nullopt, rt::OptionalInputTensors{}, "", stream);
+    context.rawBatchedInputIds.push_back(ids);
+    context.tokenIds[0] = ids;
+    auto& strategy = mDecoderRegistry->cachePrimingStrategy();
+    check::check(setUpForPrefillExecution(context, strategy) && runBaseModelPrefill(context),
+        "Active persona prewarm failed");
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    mActiveTokenIds = ids;
+    mActiveLoraName.clear();
+    return {static_cast<int64_t>(ids.size()), 0};
 }
 
 bool LLMInferenceRuntime::genAndSaveSystemPromptKVCache(

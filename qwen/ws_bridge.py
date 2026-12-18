@@ -73,6 +73,7 @@ class Bridge:
         task = None
         stop = None
         send_lock = asyncio.Lock()
+        session = self.model.new_session()
 
         async def emit(value):
             async with send_lock:
@@ -99,6 +100,7 @@ class Bridge:
                         continue
                     self.active = True
                     stop = threading.Event()
+                    opts['history'] = session
                     task = asyncio.create_task(self.request(ws, send_lock, emit, rid, text, opts, stop, received_clock))
                 except (ValueError, UnicodeError) as exc:
                     await emit({'type': 'error', 'code': 'invalid_input', 'message': str(exc)})

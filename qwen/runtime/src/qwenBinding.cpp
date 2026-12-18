@@ -118,8 +118,16 @@ public:
     LLMGenerationResponse handleRequest(LLMGenerationRequest const& request)
     {
         LLMGenerationResponse response;
-        bool const success = mRuntime->handleRequest(request, response, mStream.get());
-        ELLM_CHECK(success, "Failed to handle generation request");
+        try
+        {
+            bool const success = mRuntime->handleRequest(request, response, mStream.get());
+            ELLM_CHECK(success, "Failed to handle generation request");
+        }
+        catch (...)
+        {
+            mRuntime->invalidateActiveCache();
+            throw;
+        }
         return response;
     }
 
@@ -131,6 +139,23 @@ public:
     bool saveSystemPromptKVCache(std::string const& prompt, std::string const& loraWeightsName)
     {
         return mRuntime->genAndSaveSystemPromptKVCache(prompt, loraWeightsName, mStream.get());
+    }
+
+    void enableActiveCache(bool enabled) { mRuntime->enableActiveCache(enabled); }
+    void invalidateActiveCache() { mRuntime->invalidateActiveCache(); }
+    int64_t countInputTokens(std::vector<Message> const& messages)
+    {
+        return mRuntime->countInputTokens(messages);
+    }
+
+    std::pair<int64_t, int64_t> prewarmSystemMessage(std::string const& persona)
+    {
+        return mRuntime->prewarmSystemMessage(persona, mStream.get());
+    }
+
+    std::pair<int64_t, int64_t> getLastPrefillTokens() const
+    {
+        return mRuntime->getLastPrefillTokens();
     }
 
     bool hasDraftModel() const
@@ -362,6 +387,12 @@ PYBIND11_MODULE(_qwen_runtime, m)
             "Capture CUDA graphs for optimized decoding")
         .def("save_system_prompt_kv_cache", &PyLLMRuntime::saveSystemPromptKVCache, py::arg("prompt"),
             py::arg("lora_weights_name") = "", "Pre-generate and cache system prompt KV cache")
+        .def("enable_active_cache", &PyLLMRuntime::enableActiveCache, py::arg("enabled"))
+        .def("invalidate_active_cache", &PyLLMRuntime::invalidateActiveCache)
+        .def("count_input_tokens", &PyLLMRuntime::countInputTokens, py::arg("messages"))
+        .def("prewarm_system_message", &PyLLMRuntime::prewarmSystemMessage, py::arg("persona"),
+            py::call_guard<py::gil_scoped_release>())
+        .def("get_last_prefill_tokens", &PyLLMRuntime::getLastPrefillTokens)
         .def("has_draft_model", &PyLLMRuntime::hasDraftModel, "Check if speculative decoding draft model is loaded")
         .def("get_prefill_metrics", &PyLLMRuntime::getPrefillMetrics, py::return_value_policy::reference_internal)
         .def("get_generation_metrics", &PyLLMRuntime::getGenerationMetrics, py::return_value_policy::reference_internal)
