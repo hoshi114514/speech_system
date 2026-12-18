@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-set -euo pipefail
+# This file is sourced by users as well as scripts. Never change the caller's
+# shell options: enabling errexit here can close an interactive SSH session
+# when an unrelated command subsequently fails. Build/run entrypoints set
+# their own strict options.
 P="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export LLM_SDK_DIR="${LLM_SDK_DIR:-$HOME/TensorRT-Edge-LLM}"
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"

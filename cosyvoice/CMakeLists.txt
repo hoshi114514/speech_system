@@ -108,9 +108,16 @@ target_include_directories(cosyvoice_tokenizer PRIVATE
     "${TRT_INCLUDE_DIR}")
 target_link_libraries(cosyvoice_tokenizer PRIVATE CUDA::cudart)
 
+# Fail during configuration if the source package is incomplete, rather than
+# discovering missing local headers after an expensive SDK build.
+foreach(header IN ITEMS common.h support.h runtime_config.h session.h tokenizer.h)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/${header}")
+        message(FATAL_ERROR "Missing component header: ${CMAKE_CURRENT_SOURCE_DIR}/include/${header}. Update the complete cosyvoice source package.")
+    endif()
+endforeach()
 foreach(worker IN ITEMS duplex acoustic tokenize)
     add_executable(${worker} "src/${worker}.cpp")
-    target_include_directories(${worker} PRIVATE include
+    target_include_directories(${worker} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${LLM_SDK_DIR}/cpp" "${LLM_SDK_DIR}/3rdParty/nlohmannJson/include"
         "${TRT_INCLUDE_DIR}")
     target_link_libraries(${worker} PRIVATE "${TRT_LIBRARY}" CUDA::cudart
