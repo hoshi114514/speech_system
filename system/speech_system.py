@@ -31,10 +31,52 @@ def load_module(name, path):
     return module
 
 
+class MemoryDebug:
+    """Optional global CUDA/RAM snapshots; no Torch dependency."""
+
+    def __init__(self, enabled=False):
+        self.enabled = enabled
+        self.previous = None
+
+    def snapshot(self, stage):
+        if not self.enabled:
+            return
+        import ctypes
+        import ctypes.util
+        row = {'stage': stage, 'pid': os.getpid()}
+        try:
+            lib = ctypes.CDLL(ctypes.util.find_library('cudart') or 'libcudart.so.12')
+            fn = lib.cudaMemGetInfo
+            fn.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+            fn.restype = ctypes.c_int
+            free, total = ctypes.c_size_t(), ctypes.c_size_t()
+            code = fn(ctypes.byref(free), ctypes.byref(total))
+            if code:
+                row['cuda_error_code'] = code
+            else:
+                used = total.value - free.value
+                row.update(cuda_total_MiB=round(total.value / 2**20, 1),
+                           cuda_used_MiB=round(used / 2**20, 1),
+                           cuda_free_MiB=round(free.value / 2**20, 1))
+                if self.previous is not None:
+                    row['cuda_used_delta_MiB'] = round((used - self.previous) / 2**20, 1)
+                self.previous = used
+        except Exception as exc:
+            row['cuda_query_error'] = str(exc)
+        try:
+            fields = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
+            for key in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'):
+                row[key + '_MiB'] = round(int(fields[key].split()[0]) / 1024, 1)
+        except Exception as exc:
+            row['ram_query_error'] = str(exc)
+        print('[memory] ' + json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
 class NativeTTS:
     """Retain the existing C++ CUDA owners; communicate over anonymous pipes."""
 
-    def __init__(self, root=COSY, config=None, timeout=180):
+    def __init__(self, root=COSY, config=None, timeout=180, memory_debug=None):
+        self.memory_debug = memory_debug or MemoryDebug()
         self.root = Path(root).resolve()
         self.config = Path(config or os.environ.get('COSYVOICE_CONFIG', self.root / 'config/runtime.json')).resolve()
         self.timeout = timeout
@@ -169,6 +211,7 @@ class NativeTTS:
             ('llm', 'duplex', [str(native_config), str(self.root)]),
         ):
             executable = self.runtime_root / 'build/bin' / exe
+            self.memory_debug.snapshot(f'before cosyvoice {worker} start')
             if not executable.is_file():
                 raise FileNotFoundError(f'{worker}: {executable}')
             with (self.directory / f'{worker}.log').open('wb') as stderr:
@@ -176,6 +219,9 @@ class NativeTTS:
                     str(executable), *args, stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE, stderr=stderr, env=env, limit=262144)
             self.tasks.append(asyncio.create_task(self.pump(worker)))
+            if self.memory_debug.enabled:
+                await self.ack(worker, 'global_ready', 0)
+                self.memory_debug.snapshot(f'after cosyvoice {worker} ready (load + warmup)')
         await asyncio.gather(*(self.ack(w, 'global_ready', 0) for w in self.procs))
 
     async def begin(self):
@@ -407,12 +453,16 @@ class SpeechSystem:
 async def main(args):
     module = load_module('speech_edge_llm', QWEN / 'edge_llm.py')
     model = None
-    tts = NativeTTS(timeout=args.timeout)
+    memory = MemoryDebug(args.debug_memory)
+    tts = NativeTTS(timeout=args.timeout, memory_debug=memory)
     try:
+        memory.snapshot('before qwen load')
         model = await asyncio.to_thread(module.EdgeLLM,
             model_dir=MODEL,
             persona_path=QWEN / 'persona.md')
+        memory.snapshot('after qwen load (includes CUDA graph capture)')
         await tts.start()
+        memory.snapshot('all models ready')
         print('模型已常驻加载（无 WebSocket），音频格式：24 kHz / mono / PCM s16le。', file=sys.stderr)
         system = SpeechSystem(model, tts)
         output = Path(args.output_dir)
@@ -440,6 +490,7 @@ async def main(args):
                 except Exception:
                     print(f'\n请求失败，可能存在不完整音频：{path}', file=sys.stderr)
                     raise
+            memory.snapshot('after request completion and reset')
             stats['qwen_load_count'] = model.load_count
             stats['qwen_generation_count'] = model.generation_count
             print('\n' + json.dumps({**stats, 'wav': str(path)}, ensure_ascii=False), file=sys.stderr)
@@ -448,10 +499,14 @@ async def main(args):
             request_index += 1
             if args.text is not None and request_index >= args.repeat:
                 break
+    except BaseException:
+        memory.snapshot('failure before cleanup (failed worker may already have freed memory)')
+        raise
     finally:
         await tts.close()
         if model:
             await asyncio.to_thread(model.close)
+        memory.snapshot('after model cleanup')
 
 
 if __name__ == '__main__':
@@ -460,6 +515,8 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--debug-memory', action='store_true',
+                        help='Log global CUDA/RAM memory; load TTS workers sequentially for attribution')
     parser.add_argument('--repeat', type=int, default=1, help='Repeat --text with resident models')
     parser.add_argument('--require-overlap', action='store_true', help='Fail unless PCM arrives before Qwen finishes')
     args = parser.parse_args()
