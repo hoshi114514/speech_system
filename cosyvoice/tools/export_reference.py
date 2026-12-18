@@ -4,7 +4,9 @@ import sys, json, importlib.util, os, argparse
 from pathlib import Path
 import torch
 import numpy as np
-ROOT = Path(__file__).resolve().parents[3]
+if not os.environ.get('COSYVOICE_DEV_REPO'):
+    raise RuntimeError('Offline export requires COSYVOICE_DEV_REPO pointing to the full development repository')
+ROOT = Path(os.environ['COSYVOICE_DEV_REPO']).expanduser().resolve()
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--prompt-cache',type=Path,required=True)
 args=parser.parse_args()

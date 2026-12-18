@@ -46,7 +46,7 @@ class DebugWebSocket:
         return await self.ws.close(*args, **kwargs)
 
 ROOT=Path(__file__).resolve().parent
-REPO=ROOT.parents[1]
+REPO=ROOT
 CONFIG=Path(os.environ.get('COSYVOICE_CONFIG', ROOT/'config/runtime.json')).resolve()
 from runtime_config import check_config
 

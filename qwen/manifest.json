@@ -1,35 +1,35 @@
 {
-  "scope": "application source and pinned pristine SDK provenance; excludes models, engines and full SDK",
+  "scope": "tested application source; excludes models, SDK and build artifacts",
   "files": [
     {
       "path": "README.md",
-      "bytes": 11345,
-      "sha256": "914d5d5eebcc3323db5ddacf4e7544c764daee26735d62304b38ee3c1765a71c"
+      "bytes": 2619,
+      "sha256": "f3a20935ccf535174ab83fcde87e0e207651a291b1a7fd33272a3a2581016876"
     },
     {
       "path": "build_engine.sh",
-      "bytes": 1652,
-      "sha256": "ff0ee3477681c2dacaaf111d760461b8cccb7c68adb51f1017627b0766439985"
+      "bytes": 3253,
+      "sha256": "5c53db371e0e6d0f2ee16568bf71599a67417fd4839bfe692741989194cc7ede"
     },
     {
       "path": "build_owned_runtime.sh",
-      "bytes": 1835,
-      "sha256": "a76653051517b2a119a5c350ca88cd52caa67c1d8681f12b4570226ad122d083"
+      "bytes": 2479,
+      "sha256": "0581aba2c72da590ecb56b9ef2d4065da636706148ed3484404ce2937ab6250b"
     },
     {
       "path": "build_runtime.sh",
-      "bytes": 1599,
-      "sha256": "eb5916e26dbf9b8b335192b1c4d0c98229182bce77a986d975fbb45963b864bc"
+      "bytes": 143,
+      "sha256": "8aafc4f31cda38d7caae4e14caf8a95e18980ec07857314eb1338dbb49ac25d2"
     },
     {
       "path": "edge_llm.py",
-      "bytes": 9436,
-      "sha256": "3d266795e05cd681fea9ee9e47564a4b7fa34a1e39a7c3196690ecb52995e955"
+      "bytes": 8822,
+      "sha256": "97388500203800ec8ff44a9d6aa835c182df5082da4a61482e61c9f1abf882f0"
     },
     {
       "path": "env.sh",
-      "bytes": 1123,
-      "sha256": "ce9d3c6a85a393e08a8699adfac42ef67a3681c0ca64c88281c864b977ef67b1"
+      "bytes": 1187,
+      "sha256": "6dc44ec86a437c0bf68f3f9c578e837f76c52791a0333e64acc7b487a1588487"
     },
     {
       "path": "example_chat.py",
@@ -47,14 +47,9 @@
       "sha256": "18728294e7672b963a72e0d76371f70f7e1bb4072d98e99776351725e2db2446"
     },
     {
-      "path": "provenance/owned_runtime_validation.json",
-      "bytes": 1242,
-      "sha256": "32e698871c9feb538bdfca0637ba04c64065573fef34e74b9e2c0841ead4df42"
-    },
-    {
       "path": "provenance/sdk_source.json",
-      "bytes": 1312,
-      "sha256": "aa979f7a2a418fbdf9699b2f59ceae5a65e75c97dc26c2b70ba625b7f7447eca"
+      "bytes": 309,
+      "sha256": "8992d886f1cc03eebb538369d23bc5dce6d5bc71039e120674191bae33f90978"
     },
     {
       "path": "requirements-ws.txt",
@@ -133,8 +128,8 @@
     },
     {
       "path": "tools/test_owned_runtime.py",
-      "bytes": 2685,
-      "sha256": "92845dc6ad8bb69a09e24e37aae7a3029809c3dbedc728df1386ea72ca63df06"
+      "bytes": 4217,
+      "sha256": "6c474af930863093eeb351e6ba5f08e11fcfed2eafac9d51a98003f5c3200f64"
     },
     {
       "path": "tools/verify_package.py",

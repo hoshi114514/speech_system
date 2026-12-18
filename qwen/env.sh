@@ -10,12 +10,12 @@ fi
 export PYTHON
 
 # Set the SDK checkout here once; all other paths are derived automatically.
-export QWEN_SDK_DIR="${QWEN_SDK_DIR:-/home/jetson/liuheng/TensorRT-Edge-LLM}"
+export QWEN_SDK_DIR="${QWEN_SDK_DIR:-$HOME/TensorRT-Edge-LLM}"
 export QWEN_SDK_BUILD_DIR="${QWEN_SDK_BUILD_DIR:-$ROOT/build/pristine-libs}"
 export QWEN_BINDING_DIR="${QWEN_BINDING_DIR:-$ROOT/build/qwen-owned}"
 export TRT_PACKAGE_DIR="${TRT_PACKAGE_DIR:-/usr}"
 export CUDA_DIR="${CUDA_DIR:-/usr/local/cuda}"
-export EDGELLM_MODEL_DIR="${EDGELLM_MODEL_DIR:-$PROJECT_ROOT/models/qwen/llm/engine}"
+export EDGELLM_MODEL_DIR="${EDGELLM_MODEL_DIR:-$PROJECT_ROOT/models/qwen/llm}"
 export EDGELLM_PLUGIN_PATH="${EDGELLM_PLUGIN_PATH:-$QWEN_SDK_BUILD_DIR/libNvInfer_edgellm_plugin.so}"
 export EDGELLM_BINDING_DIR="$QWEN_BINDING_DIR"
 export EDGELLM_MMAP_EMBEDDING="${EDGELLM_MMAP_EMBEDDING:-1}"

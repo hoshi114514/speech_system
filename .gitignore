@@ -38,3 +38,4 @@
 
 # Local deployment model archives and weights, transferred separately
 /models/
+/system_test/

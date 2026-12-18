@@ -11,7 +11,10 @@ import sys
 import time
 import traceback
 
-ROOT = Path(__file__).resolve().parents[3]
+# Development-only exporter: source repository is explicit, not an installed runtime dependency.
+if not os.environ.get('COSYVOICE_DEV_REPO'):
+    raise RuntimeError('Offline export requires COSYVOICE_DEV_REPO pointing to the full development repository')
+ROOT = Path(os.environ['COSYVOICE_DEV_REPO']).expanduser().resolve()
 OUT = Path(os.environ.get('COSYVOICE_MODEL_DIR', ROOT/'pretrain_models/CosyVoice2-0.5B-MeanFlow-W4A16-DSpark3'))/'native/hift'
 MODEL = Path(os.environ.get('COSYVOICE_MODEL_DIR', ROOT/'pretrain_models/CosyVoice2-0.5B-MeanFlow-W4A16-DSpark3'))
 sys.path.insert(0, str(ROOT))

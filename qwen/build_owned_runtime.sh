@@ -5,9 +5,21 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/env.sh"
 : "${QWEN_SDK_DIR:?Edge-LLM SDK not found. Set QWEN_SDK_DIR once at the top of this script.}"
-ARCH="${QWEN_CUDA_ARCH:-87}"
+case "$(uname -m):${QWEN_PLATFORM:-auto}" in
+    aarch64:auto|aarch64:jetson)
+        [[ -r /etc/nv_tegra_release ]] || grep -aq 'Jetson' /proc/device-tree/model 2>/dev/null || { printf '%s\n' 'Jetson platform detection failed.' >&2; exit 1; }
+        ARCH="${QWEN_CUDA_ARCH:-87}"
+        ;;
+    x86_64:workstation)
+        [[ "${QWEN_CUDA_ARCH:-}" == 89 ]] || { printf '%s\n' 'Workstation validation requires explicit QWEN_CUDA_ARCH=89.' >&2; exit 1; }
+        ARCH=89
+        printf '%s\n' 'WORKSTATION PIPELINE VALIDATION ONLY: SM89 engines are not Jetson engines.'
+        ;;
+    *) printf '%s\n' 'Run on Jetson, or explicitly set QWEN_PLATFORM=workstation QWEN_CUDA_ARCH=89.' >&2; exit 1 ;;
+esac
+printf 'SDK revision: %s\n' "$(git -C "$QWEN_SDK_DIR" rev-parse HEAD)"
 LIB_BUILD="${QWEN_SDK_BUILD_DIR:-$ROOT/build/pristine-libs}"
-OWNED_BUILD="${QWEN_OWNED_BUILD_DIR:-$ROOT/build/qwen-owned}"
+OWNED_BUILD="$QWEN_BINDING_DIR"
 PYBIND_DIR="${pybind11_DIR:-$("$PYTHON" -m pybind11 --cmakedir)}"
 # Defined AARCH64_BUILD suppresses upstream's unconditional architecture list;
 # OFF does not select cross compilation. No source edit is required.

@@ -15,12 +15,32 @@ parser.add_argument("--output", required=True)
 args = parser.parse_args()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from edge_llm import EdgeLLM
-requests = ["你好，请用一句话介绍自己。", "一加一等于几？", "请写两句关于春天的诗。"]
-results = {}
-with EdgeLLM(args.model) as llm:
+requests = ["你好，请用一句话介绍自己。", "一加一等于几？", "请写两句关于春天的诗。",
+            "请计算17乘以23，只回答最终的阿拉伯数字。"]
+results = {"platform": os.environ.get("QWEN_PLATFORM", "auto"), "cuda_graph": True,
+           "mmap_embedding": os.environ.get("EDGELLM_MMAP_EMBEDDING"), "timings": []}
+load_start = time.monotonic()
+with EdgeLLM(args.model, capture_cuda_graph=True) as llm:
+    results["load_and_graph_seconds"] = time.monotonic() - load_start
+    results["binding"] = llm._binding.__file__
+    mapped_libraries = Path("/proc/self/maps").read_text()
+    results["mapped_runtime_files"] = sorted({line.split()[-1] for line in mapped_libraries.splitlines()
+                                              if "_qwen_runtime" in line or "libNvInfer_edgellm_plugin" in line
+                                              or "embedding.safetensors" in line})
+    assert any("embedding.safetensors" in path for path in results["mapped_runtime_files"]), "mmap not active"
     for loop in range(2):
-        answers = [llm.generate(text, top_k=1, max_new_tokens=64) for text in requests]
+        answers = []
+        for text in requests:
+            start = time.monotonic()
+            answer = llm.generate(text, top_k=1, max_new_tokens=64)
+            elapsed = time.monotonic() - start
+            answers.append(answer)
+            results["timings"].append({"loop": loop, "prompt": text, "answer": answer,
+                                      "seconds": elapsed, "tokens": llm.last_output_tokens,
+                                      "tokens_per_second": llm.last_output_tokens / elapsed})
         results[str(loop)] = answers
+    assert "391" in results["0"][3], "math smoke did not produce expected 391"
+    assert any("一" <= char <= "鿿" for char in results["0"][0]), "Chinese smoke failed"
     assert results["0"] == results["1"], "request state leaked between loops"
     start = time.monotonic()
     chunks = []
@@ -51,6 +71,7 @@ with EdgeLLM(args.model) as llm:
         else:
             raise AssertionError("invalid input accepted")
     assert llm.generate(requests[1], top_k=1, max_new_tokens=64) == results["0"][1]
+    assert llm.load_count == 1, "model was loaded more than once"
     results["load_count"] = llm.load_count
     results["generation_count"] = llm.generation_count
 Path(args.output).write_text(json.dumps(results, ensure_ascii=False, indent=2)+"\n")

@@ -1,4 +1,6 @@
 import sys, importlib.util, json, time
+if __name__ == '__main__' and (len(sys.argv) != 2 or sys.argv[1] != 'export'):
+ raise SystemExit('Offline export only: use export_hift.py export with COSYVOICE_DEV_REPO. For existing ONNX use tools/build_onnx.py hift --onnx INPUT --output NEW_ENGINE (no Torch/checkpoint).')
 from pathlib import Path
 import torch
 import tensorrt as trt

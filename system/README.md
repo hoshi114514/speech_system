@@ -1,37 +1,64 @@
-# 本地流式语音系统
+# 本地双模型流式联调
 
-面向维护和调用此系统的开发者。复用现有 Qwen / CosyVoice 模型和原生流式实现，不修改两个原项目，不启动 WebSocket 服务，不下载依赖。
+面向维护和部署此系统的开发者。输入文本后，常驻 Qwen 将生成的 **text 增量**立即送入常驻 CosyVoice，CosyVoice 按块生成音频。不会等 Qwen 完整回答后才启动 TTS；不把 Qwen token ID 当作 CosyVoice token ID 使用。
 
 ## 架构
 
 ```text
-文本 → 常驻 Qwen（主 Python 进程 / 原生推理线程）
-     → text_delta → 匿名 stdin/stdout 管道
-     → 常驻 CosyVoice duplex → speech_token
-     → 常驻 CosyVoice acoustic → PCM chunk → 回调 / WAV
+文本 → Qwen EdgeLLM.stream_generate（Python / 原生线程）
+     → text_delta → 匿名管道 → CosyVoice duplex
+     → speech_token → CosyVoice acoustic → PCM 回调 / WAV
 ```
 
-这是**统一入口、多进程本地流水线**，不是将全部 CUDA 引擎塞进同一个进程。Qwen 进程内调用已有的 `edge_llm.py::stream_generate`；CosyVoice 复用其现成 C++ worker，不再经过 Python WebSocket server。这样保留原来的 CUDA 所有权和取消协议，也避免不同 Edge-LLM 插件在同一进程冲突。
+这是本地多进程流水线，不启动 WebSocket。两个组件的 CUDA/plugin 保持独立进程所有权；CosyVoice 沿用原生临时 WAV 文件适配，并非零拷贝。发送文本和接收音频并发执行，队列有界，慢回调会形成背压。
 
-Qwen 每个增量立即传给 CosyVoice，不等整句、标点或完整回答。TTS 自身仍需要凑够文本 token / speech token 才能出首块。PCM 仍沿用原生临时 WAV 文件适配，不是零拷贝；消除 WebSocket 不代表消除推理、缓冲和磁盘延迟。
+## 打包后的使用
 
-## 使用
-
-默认路径以当前项目目录为基准，不再自动加载历史实验目录的环境：
+默认只使用包内相对目录，不自动查找本机历史测试目录：
 
 ```bash
-cd /path/to/speech_system
-bash system/run.sh --text '你好，请用一句简短的话介绍你自己。'
-bash system/run.sh  # 交互模式
+bash system_test/run.sh --text '你好，请简单介绍自己。'
+bash system_test/run.sh  # 交互模式，/quit 退出
 ```
 
-参数：`--output-dir`、`--max-new-tokens`（默认 256）、`--timeout`（默认 180 秒）。CLI 默认不播放音频；通过 `on_audio` 可接入播放器或其他消费者。每个 PCM chunk 为 24000 Hz、单声道、signed int16 little-endian，没有 WAV 头。
+默认模型根目录为 `models/qwen/llm`（其中直接放 config.json、llm.engine 等）和 `models/cosyvoice`。先按组件 README 准备目标设备对应的 build、模型及动态库；本机 RTX 4090 的 build/engine 不能直接作为 Jetson 的验证结果。
 
-输出目录使用独立文件名且拒绝覆盖。请求失败时可能保留已写出的部分音频，不能将其视为完整回答。`LENGTH` 等非 EOS 结束按失败处理。默认沿用 Qwen 原有 persona，不增加会话历史。
+参数：
 
-## Python 接入
+- `--text`：单条输入；省略进入常驻交互模式。
+- `--repeat N`：在同一进程内重复 `--text`，验证模型/worker 复用。
+- `--output-dir`：WAV 目录，默认 `system_test/outputs`，文件独立命名、拒绝覆盖。
+- `--max-new-tokens`：Qwen 上限，默认 256；到达 LENGTH 视为截断失败。
+- `--timeout`：每次请求超时，默认 180 秒。
+- `--require-overlap`：要求首 PCM 早于 Qwen 原生流结束，否则退出失败。短回答可能在 TTS 首块形成之前已经生成结束，这不等于代码没有增量传输。
 
-在与 `run.sh` 相同的动态库 / Python 环境中：
+CLI 流式打印文本、流式写 WAV，**默认不播放**。音频回调接收 24000 Hz、单声道、signed int16 little-endian 的原始 PCM，无 WAV 头。失败时保留的文件可能只有部分音频，不能当作完整回答。
+
+## 本机外部组件与模型联调
+
+以下路径只用于本机测试，不写入部署默认配置：
+
+```bash
+QWEN_ROOT=/home/liuheng/qwen_jetson/jetson_qwen_test/qwen \
+COSYVOICE_ROOT=/home/liuheng/Cosyvoice_jetson/jetson_cosyvoice_test/cosyvoice \
+EDGELLM_MODEL_DIR=/home/liuheng/qwen_jetson/jetson_qwen_test/models/qwen/llm \
+COSYVOICE_MODEL_DIR=/home/liuheng/Cosyvoice_jetson/jetson_cosyvoice_test/models/cosyvoice \
+TRT_LIB_DIR=/home/liuheng/Qwen3-TTS/experiments/edgellm_repro/trt_root/lib \
+CUDA_VISIBLE_DEVICES=0 \
+bash system_test/run.sh --text '请用五句话解释为什么天空是蓝色的。每句话二十字左右，直接回答。' --repeat 2
+```
+
+测试机器的 Qwen binding 为 Python 3.12 ABI，请使用匹配的 `PYTHON`。`TRT_LIB_DIR` 也应按设备实际安装设置。
+
+环境变量：`QWEN_ROOT`、`COSYVOICE_ROOT`、`PYTHON`、`QWEN_BINDING_DIR`、`EDGELLM_PLUGIN_PATH`（Qwen）、`EDGELLM_MODEL_DIR`、`COSYVOICE_CONFIG`、`COSYVOICE_MODEL_DIR`、`COSYVOICE_PLUGIN_PATH`（TTS）、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_VISIBLE_DEVICES`。
+
+如只借用外部 CosyVoice 编译产物而保留当前组件源码，可设置 `COSYVOICE_RUNTIME_ROOT`；默认为 `COSYVOICE_ROOT`。该目录必须具有完整的 `build/manifest.json` 和对应 build 文件，不只是两个可执行文件。
+
+CosyVoice 的相对 model_dir 按配置文件目录解析；相对 plugin 按组件/运行库根目录解析。启动时生成私有绝对路径配置，不修改原 JSON，并复用组件的 build、engine、resource、plugin 哈希验证，不绕过兼容性检查。两个模型的容量不同；长回答可能先触及 CosyVoice 的 KV/input 容量，此时会取消本轮并报告失败，不能仅通过提高 Qwen token 上限解决。
+
+## Python 回调接入
+
+在与 run.sh 相同的动态库 / Python 环境中，将 `system_test` 加入 Python 搜索路径：
 
 ```python
 import asyncio
@@ -39,9 +66,7 @@ from speech_system import SpeechSystem, NativeTTS, load_module, QWEN, MODEL
 
 async def main():
     module = load_module('local_edge', QWEN / 'edge_llm.py')
-    model = module.EdgeLLM(
-        model_dir=MODEL,
-        persona_path=QWEN / 'persona.md')
+    model = module.EdgeLLM(model_dir=MODEL, persona_path=QWEN / 'persona.md')
     tts = NativeTTS()
     try:
         await tts.start()
@@ -49,7 +74,7 @@ async def main():
         stats = await system.speak(
             '你好',
             on_text=lambda delta: print(delta, end='', flush=True),
-            on_audio=lambda pcm: audio_consumer(pcm))  # 替换为你的 PCM 消费函数
+            on_audio=lambda pcm: audio_consumer(pcm))  # 替换为自己的播放器/消费者
         print(stats)
     finally:
         await tts.close()
@@ -58,31 +83,14 @@ async def main():
 asyncio.run(main())
 ```
 
-回调可以是普通函数或 async 函数。回调应快速返回；慢消费者会产生背压。一个实例串行处理请求；关闭 / 取消时等待 Qwen 原生线程退出、向两个 TTS worker 发 cancel 并等待确认，再允许下一轮。
+回调可为同步或 async 函数，应快速返回。单实例串行处理请求；结束/取消时关闭 Qwen 生成器并等待原生线程退出，向两个 TTS worker 发送 cancel 并等待确认后再复用。
 
-## 环境与部署
+## 验证与统计
 
-可覆盖的部署变量：`QWEN_ROOT`、`COSYVOICE_ROOT`、`PYTHON`、`QWEN_BINDING_DIR`、`EDGELLM_PLUGIN_PATH`、`EDGELLM_MODEL_DIR`、`COSYVOICE_CONFIG`、`COSYVOICE_MODEL_DIR`、`COSYVOICE_PLUGIN_PATH`、`TRT_PACKAGE_DIR`、`TRT_LIB_DIR`、`CUDA_VISIBLE_DEVICES`。
+```bash
+python3 -m unittest discover -s system_test -p 'test_*.py' -v
+```
 
-Qwen 和 CosyVoice worker 的插件分别设置，不能误用同一个 `EDGELLM_PLUGIN_PATH`。迁移 Jetson 时必须提供目标平台重编译的 binding、worker、engine 和兼容 TensorRT 环境；当前 4090 测试不能代表 Orin 已通过。
+这些是 CPU 编排回归测试，覆盖并发音频消费、终止块文本、重复请求、截断和异常传播，**不代替真实双模型测试**。
 
-## 实机验证
-
-2026-12-16，本机 RTX 4090 单次完整链路通过：
-
-- 首文本约 119 ms，首 PCM 约 292 ms，总耗时约 659 ms。
-- 音频 124800 samples / 6 chunks / 5.2 秒；完成原因 END_ID。
-- 时间从模型加载完成后的请求开始计算，包含会话 reset，不包含冷启动；不是与 WebSocket 的对照测试，也不是延迟承诺。
-- 未进行听感认证或 Jetson 验证。
-
-## 整理后的路径
-
-- Qwen 接口：`../qwen/edge_llm.py`；persona：`../qwen/persona.md`。
-- Qwen 模型：`../models/qwen/llm`。
-- Qwen binding / plugin：`../qwen/build/qwen-owned/`、`../qwen/build/pristine-libs/libNvInfer_edgellm_plugin.so`。
-- Qwen engine：`../models/qwen/llm/engine/`。
-- CosyVoice 模型：`../models/cosyvoice`。
-- CosyVoice worker：`../cosyvoice/build/bin/{duplex,acoustic}`。
-- CosyVoice 配置：`../cosyvoice/config/runtime.json`；插件默认按 cosyvoice 目录解析，或使用 `COSYVOICE_PLUGIN_PATH`。
-
-以上默认路径均从仓库目录结构推导：代码在 `qwen/`、`cosyvoice/`、`system/`，模型与 engine 在 `models/`。可用环境变量覆盖部署路径；仓库移动时不需要修改文档里的个人目录。注意：当前 checkout 未必包含模型或目标平台 build 产物，需先准备模型并按各组件 README 构建。
+真实 CLI 每次输出首文本、首音频、Qwen 原生流结束、总耗时及 WAV 路径；`audio_before_qwen_finished` 表示实测是否时间重叠。`workers` 包含 PID、engine_loads、context_creates，重复请求应保持不变；Qwen 的 load_count 应为 1，generation_count 递增。时间不包含模型加载与全局 warmup。未做听感认证；波形文件非空不能证明语音内容正确。

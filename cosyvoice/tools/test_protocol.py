@@ -39,7 +39,11 @@ async def receive_audio(w,name,cancel=False,disconnect=False,first=None):
    if cancel:await send(w,'cancel');cancel=False
   elif j['type'] in ('done','error','cancelled'):
    assert j['samples']==len(pcm)//2,j
-   if j['type']=='done':assert j['samples']==j['generated_tokens']*960
+   if j['type']=='done':
+    assert j['samples']==j['generated_tokens']*960 and j['samples']>0
+    rms=math.sqrt(sum(x*x for (x,) in struct.iter_unpack('<h',pcm))/(len(pcm)//2))/32768
+    assert math.isfinite(rms) and rms>0, 'Nonfinite or silent PCM'
+    j['rms']=rms
    with wave.open(str(RESULTS/(name+'.wav')),'wb') as f:f.setparams((1,2,24000,0,'NONE','not compressed'));f.writeframes(pcm)
    return {**j,'received_chunks':seq,'receive_ms':(time.monotonic()-begun)*1000}
   else:raise AssertionError(j)
@@ -56,7 +60,7 @@ async def normal(name,route='text',fixture=False):
   await start(w,name);first=asyncio.Event();t=time.monotonic();reader=asyncio.create_task(receive_audio(w,name,first=first))
   text='你好，今天天气很好。我们一起出去散步吧。'
   if route=='token':
-   encoded=subprocess.check_output([str(ROOT/'build/bin/tokenize'),str(Path(os.environ.get('COSYVOICE_CONFIG',ROOT/'config/runtime.json')).resolve()),str(ROOT.parents[1])],input=json.dumps([text])+'\n',text=True)
+   encoded=subprocess.check_output([str(ROOT/'build/bin/tokenize'),str(Path(os.environ.get('COSYVOICE_CONFIG',ROOT/'config/runtime.json')).resolve()),str(ROOT)],input=json.dumps([text])+'\n',text=True)
    ids=json.loads(encoded)[0];await send(w,'token_delta',tokens=ids)
   elif fixture:
    for c in text:await send(w,'text_delta',text=c);await asyncio.sleep(.01)

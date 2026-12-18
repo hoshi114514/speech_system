@@ -1,0 +1,10 @@
+/build/
+/deps/
+/models/
+/logs/
+/results/
+/tmp/
+__pycache__/
+*.pyc
+/config/*.local.json
+/tools/env.local.sh

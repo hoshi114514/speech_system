@@ -16,7 +16,7 @@ import threading
 
 _ROOT = Path(__file__).resolve().parent
 _SDK = Path(os.environ.get("EDGELLM_SDK_DIR", str(_ROOT / "sdk")))
-DEFAULT_MODEL_DIR = Path(os.environ.get("EDGELLM_MODEL_DIR", str(_ROOT.parent / "models/qwen/llm/engine")))
+DEFAULT_MODEL_DIR = Path(os.environ.get("EDGELLM_MODEL_DIR", str(_ROOT.parent / "models/qwen/llm")))
 DEFAULT_PERSONA_PATH = _ROOT / "persona.md"
 
 

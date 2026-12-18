@@ -20,7 +20,7 @@ import wave
 BASE = Path(__file__).resolve().parent
 PROJECT = BASE.parent
 QWEN = Path(os.environ.get('QWEN_ROOT', PROJECT / 'qwen')).expanduser().resolve()
-MODEL = Path(os.environ.get('EDGELLM_MODEL_DIR', PROJECT / 'models/qwen/llm/engine')).expanduser().resolve()
+MODEL = Path(os.environ.get('EDGELLM_MODEL_DIR', PROJECT / 'models/qwen/llm')).expanduser().resolve()
 COSY = Path(os.environ.get('COSYVOICE_ROOT', PROJECT / 'cosyvoice')).expanduser().resolve()
 
 
@@ -38,6 +38,8 @@ class NativeTTS:
         self.root = Path(root).resolve()
         self.config = Path(config or os.environ.get('COSYVOICE_CONFIG', self.root / 'config/runtime.json')).resolve()
         self.timeout = timeout
+        # Optional compiled-runtime root; Python/native protocol stays from this checkout.
+        self.runtime_root = Path(os.environ.get('COSYVOICE_RUNTIME_ROOT', self.root)).expanduser().resolve()
         self.procs = {}
         self.tasks = []
         self.waiters = {}
@@ -115,26 +117,48 @@ class NativeTTS:
         env = os.environ.copy()
         # Qwen and CosyVoice may use different Edge-LLM plugin builds.
         cfg = json.loads(self.config.read_text())
-        plugin = Path(os.environ.get('COSYVOICE_PLUGIN_PATH', cfg['plugin']))
-        env['EDGELLM_PLUGIN_PATH'] = str(plugin if plugin.is_absolute() else self.root / plugin)
-        model = Path(os.environ.get('COSYVOICE_MODEL_DIR', PROJECT / 'models/cosyvoice')).expanduser().resolve()
+        configured = os.environ.get('COSYVOICE_MODEL_DIR', cfg.get('model_dir', ''))
+        model = Path(configured).expanduser() if configured else self.root.parent / 'models/cosyvoice'
+        if not model.is_absolute():
+            model = self.config.parent / model
+        model = model.resolve()
+        plugin = Path(os.environ.get('COSYVOICE_PLUGIN_PATH', cfg['plugin'])).expanduser()
+        if not plugin.is_absolute():
+            plugin = self.runtime_root / plugin
+        plugin = plugin.resolve()
         env['COSYVOICE_MODEL_DIR'] = str(model)
-        # Validate the same absolute paths passed to the native workers, not
-        # the Qwen plugin inherited by the parent Python process.
-        files = {key: model / value for key, value in cfg['files'].items()}
-        files['plugin'] = Path(env['EDGELLM_PLUGIN_PATH'])
-        files.update({worker: self.root / 'build/bin' / exe
-                      for worker, exe in (('llm', 'duplex'), ('acoustic', 'acoustic'))})
+        # NativeConfig reads the plugin from JSON, not COSYVOICE_PLUGIN_PATH.
+        # Use a private config; never rewrite the bundle's deployment config.
+        cfg['model_dir'], cfg['plugin'] = str(model), str(plugin)
+        native_config = self.directory / 'runtime.json'
+        native_config.write_text(json.dumps(cfg, ensure_ascii=False))
+        files = {key: str(model / value) for key, value in cfg['files'].items()}
+        files['plugin'] = str(plugin)
         for key, path in files.items():
-            if not path.is_file() or path.stat().st_size == 0:
+            if not Path(path).is_file() or Path(path).stat().st_size == 0:
                 raise FileNotFoundError(f'{key}: {path}')
+        # Keep the component's engine/resource/plugin and build hash validation.
+        artifacts = load_module('speech_cosy_artifacts', self.root / 'tools/artifacts.py')
+        artifacts.ROOT = self.runtime_root
+        artifacts.verify_model(model, files)
+        env['EDGELLM_PLUGIN_PATH'] = str(plugin)
+        libraries = [str(self.runtime_root / 'build/lib')]
+        if os.environ.get('TRT_LIB_DIR'):
+            libraries.append(os.environ['TRT_LIB_DIR'])
+        libraries.append(str(Path(os.environ.get('CUDA_HOME', '/usr/local/cuda')) / 'lib64'))
+        env['LD_LIBRARY_PATH'] = ':'.join(libraries + [env.get('LD_LIBRARY_PATH', '')])
+        for variable in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS'):
+            env[variable] = '4'
         for worker, exe, args in (
-            ('acoustic', 'acoustic', [str(self.directory / 'warmup'), str(self.config), str(self.root.parent)]),
-            ('llm', 'duplex', [str(self.config), str(self.root.parent)]),
+            ('acoustic', 'acoustic', [str(self.directory / 'warmup'), str(native_config), str(self.root)]),
+            ('llm', 'duplex', [str(native_config), str(self.root)]),
         ):
+            executable = self.runtime_root / 'build/bin' / exe
+            if not executable.is_file():
+                raise FileNotFoundError(f'{worker}: {executable}')
             with (self.directory / f'{worker}.log').open('wb') as stderr:
                 self.procs[worker] = await asyncio.create_subprocess_exec(
-                    str(self.root / 'build/bin' / exe), *args, stdin=asyncio.subprocess.PIPE,
+                    str(executable), *args, stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE, stderr=stderr, env=env, limit=262144)
             self.tasks.append(asyncio.create_task(self.pump(worker)))
         await asyncio.gather(*(self.ack(w, 'global_ready', 0) for w in self.procs))
@@ -153,8 +177,11 @@ class NativeTTS:
                                                'directory': str(directory)}) for w in self.procs))
         states = await asyncio.gather(*(self.ack(w, 'ready', g) for w in self.procs))
         for worker, state in zip(self.procs, states):
-            if state['engine_loads'] != self.health[worker]['engine_loads']:
-                raise RuntimeError('Unexpected engine reload')
+            for key in ('pid', 'engine_loads', 'context_creates'):
+                if state[key] != self.health[worker][key]:
+                    raise RuntimeError(f'Unexpected {worker} {key} change')
+        self.current['workers'] = {w: {k: state[k] for k in ('pid', 'engine_loads', 'context_creates')}
+                                   for w, state in zip(self.procs, states)}
         return self.current
 
     async def end(self):
@@ -243,20 +270,27 @@ class SpeechSystem:
                     pass
 
         def produce():
-            stream = self.model.stream_generate(text, max_new_tokens=max_new_tokens, cancel_event=stop)
+            stream = None
             try:
+                stream = self.model.stream_generate(text, max_new_tokens=max_new_tokens, cancel_event=stop)
                 for chunk in stream:
+                    if chunk.finished:
+                        stats['qwen_finished_ms'] = (time.perf_counter() - start) * 1000
                     put(chunk)
                     if stop.is_set():
                         break
             except BaseException as exc:
                 put(exc)
             finally:
-                stream.close()
-                put(None)
+                try:
+                    if stream is not None:
+                        stream.close()
+                finally:
+                    put(None)
 
         try:
             r = await self.tts.begin()
+            stats['workers'] = r['workers']
             stats['tts_ready_ms'] = (time.perf_counter() - start) * 1000
             generation_start = time.perf_counter()
             worker = threading.Thread(target=produce, name='speech-qwen')
@@ -342,6 +376,7 @@ class SpeechSystem:
                 if sender.done() and done.done():
                     break
             stats['total_ms'] = (time.perf_counter() - start) * 1000
+            stats['audio_before_qwen_finished'] = stats.get('first_audio_ms', float('inf')) < stats['qwen_finished_ms']
             stats['complete'] = True
             return stats
         finally:
@@ -367,6 +402,7 @@ async def main(args):
         system = SpeechSystem(model, tts)
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
+        request_index = 0
         while True:
             text = args.text if args.text is not None else await asyncio.to_thread(input, '\n输入文本（/quit 退出）：')
             if text.strip() == '/quit':
@@ -389,8 +425,13 @@ async def main(args):
                 except Exception:
                     print(f'\n请求失败，可能存在不完整音频：{path}', file=sys.stderr)
                     raise
+            stats['qwen_load_count'] = model.load_count
+            stats['qwen_generation_count'] = model.generation_count
             print('\n' + json.dumps({**stats, 'wav': str(path)}, ensure_ascii=False), file=sys.stderr)
-            if args.text is not None:
+            if args.require_overlap and not stats['audio_before_qwen_finished']:
+                raise RuntimeError('No PCM arrived before Qwen finished; use a longer response to verify overlap')
+            request_index += 1
+            if args.text is not None and request_index >= args.repeat:
                 break
     finally:
         await tts.close()
@@ -404,7 +445,11 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--repeat', type=int, default=1, help='Repeat --text with resident models')
+    parser.add_argument('--require-overlap', action='store_true', help='Fail unless PCM arrives before Qwen finishes')
     args = parser.parse_args()
+    if args.repeat < 1 or (args.repeat != 1 and args.text is None):
+        parser.error('--repeat must be positive and requires --text')
     try:
         asyncio.run(main(args))
     except (KeyboardInterrupt, EOFError):

@@ -8,6 +8,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 
+if(NOT EDGELLM_KERNEL_LIB STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/edgellm-sdk/cpp/libedgellmKernels.a"
+    OR NOT EDGELLM_PLUGIN_PATH STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/build/edgellm-sdk/libNvInfer_edgellm_plugin.so")
+    message(FATAL_ERROR "Kernels/plugin must come from this component's fresh SDK build, not an old library")
+endif()
 foreach(required IN ITEMS
     "${LLM_SDK_DIR}/cpp/runtime/exec/engineExecutor.cpp"
     "${LLM_SDK_DIR}/cpp/runtime/preprocess/stepPreparer.h"
@@ -23,7 +27,41 @@ find_path(TRT_INCLUDE_DIR NvInfer.h
 find_library(TRT_LIBRARY NAMES nvinfer libnvinfer.so.10
     HINTS "${TRT_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
 
-# SDK kernels are supplied once, using the same kernels-only build as Qwen.
+# SDK kernels are freshly built in this component's private build directory.
+# Build the pinned SDK llm_build frontend and builder sources here as well.
+# Its CLI has no thread/workspace switches; apply only those two resource bounds
+# to a generated copy of builderUtils.cpp, leaving the SDK checkout clean.
+file(READ "${LLM_SDK_DIR}/cpp/builder/builderUtils.cpp" BUILDER_UTILS)
+set(BUILDER_HOOK "    // Create network definition with strongly typed flag")
+set(CONFIG_HOOK "    return config;\n}")
+foreach(HOOK IN ITEMS "${BUILDER_HOOK}" "${CONFIG_HOOK}")
+    string(FIND "${BUILDER_UTILS}" "${HOOK}" HOOK_POSITION)
+    if(HOOK_POSITION EQUAL -1)
+        message(FATAL_ERROR "Pinned builder resource-bound hook missing; do not build unbounded")
+    endif()
+endforeach()
+string(REPLACE "${BUILDER_HOOK}"
+    "    builder->setMaxThreads(4);\n${BUILDER_HOOK}" BUILDER_UTILS "${BUILDER_UTILS}")
+string(REPLACE "${CONFIG_HOOK}"
+    "    config->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE, size_t{2} << 30);\n${CONFIG_HOOK}"
+    BUILDER_UTILS "${BUILDER_UTILS}")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/builderUtils.cpp" "${BUILDER_UTILS}")
+find_library(TRT_ONNX_LIBRARY NAMES nvonnxparser libnvonnxparser.so.10
+    HINTS "${TRT_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+file(GLOB BUILDER_CPP CONFIGURE_DEPENDS "${LLM_SDK_DIR}/cpp/builder/*.cpp")
+list(FILTER BUILDER_CPP EXCLUDE REGEX "/builderUtils.cpp$")
+file(GLOB_RECURSE BUILDER_COMMON CONFIGURE_DEPENDS "${LLM_SDK_DIR}/cpp/common/*.cpp")
+add_executable(llm_build "${LLM_SDK_DIR}/examples/llm/llm_build.cpp"
+    ${BUILDER_CPP} ${BUILDER_COMMON} "${CMAKE_CURRENT_BINARY_DIR}/generated/builderUtils.cpp")
+target_include_directories(llm_build PRIVATE "${LLM_SDK_DIR}/cpp"
+    "${LLM_SDK_DIR}/cpp/builder" "${LLM_SDK_DIR}/examples/multimodal"
+    "${LLM_SDK_DIR}/3rdParty/stb" "${LLM_SDK_DIR}/3rdParty/nlohmannJson/include" "${TRT_INCLUDE_DIR}")
+target_link_libraries(llm_build PRIVATE "${TRT_LIBRARY}" "${TRT_ONNX_LIBRARY}"
+    CUDA::cudart CUDA::cuda_driver Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(llm_build PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/build/bin"
+    BUILD_RPATH "$ORIGIN/../lib;${TRT_LIB_DIR}")
+
 file(GLOB_RECURSE SDK_CPP CONFIGURE_DEPENDS
     "${LLM_SDK_DIR}/cpp/common/*.cpp"
     "${LLM_SDK_DIR}/cpp/runtime/*.cpp"

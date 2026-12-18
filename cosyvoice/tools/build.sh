@@ -1,46 +1,52 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 P="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-trap 'printf "CosyVoice build failed at line %s. See output above.\n" "$LINENO" >&2' ERR
 source "$P/tools/env.sh"
-: "${LLM_SDK_DIR:?SDK not found; set LLM_SDK_DIR in tools/env.sh}"
+trap 'printf "CosyVoice build failed at line %s; no legacy artifacts will be used.\n" "$LINENO" >&2' ERR
 EXPECTED_SDK=f9cc74623d95d7acf1addab6026b9d410ba81f52
-ACTUAL_SDK="$(git -C "$LLM_SDK_DIR" rev-parse HEAD)"
-if [[ "$ACTUAL_SDK" != "$EXPECTED_SDK" ]]; then
-    printf 'SDK version mismatch: expected %s, got %s. SDK was not modified.\n' "$EXPECTED_SDK" "$ACTUAL_SDK" >&2
-    exit 1
+[[ "$(git -C "$LLM_SDK_DIR" rev-parse HEAD)" == "$EXPECTED_SDK" ]] || {
+    printf 'SDK must be exactly %s\n' "$EXPECTED_SDK" >&2; exit 1;
+}
+# Same validator is used before compilation and when recording build provenance.
+# Only googletest HEAD mismatch is excluded: BUILD_UNIT_TESTS is fixed OFF below.
+"$PYTHON" "$P/tools/artifacts.py" check-sdk
+ARCH="${CUDA_ARCH:-}"
+if [[ -z "$ARCH" ]]; then
+    ARCH="$("$PYTHON" -I -c 'import ctypes; c=ctypes.CDLL("libcuda.so.1"); assert c.cuInit(0)==0; d=ctypes.c_int(); assert c.cuDeviceGet(ctypes.byref(d),0)==0; a=ctypes.c_int(); b=ctypes.c_int(); assert c.cuDeviceComputeCapability(ctypes.byref(a),ctypes.byref(b),d)==0; print(str(a.value)+str(b.value))')"
 fi
-for file in "$LLM_SDK_DIR/cpp/runtime/exec/engineExecutor.cpp" "$CUDA_HOME/bin/nvcc"; do
-    [[ -f "$file" ]] || { printf 'Missing build input: %s\n' "$file" >&2; exit 1; }
+ARCH="${ARCH#sm_}"; ARCH="${ARCH#compute_}"
+[[ "$ARCH" == 89 || "$ARCH" == 87 ]] || { printf 'Expected architecture 89 (4090) or 87 (Orin), got %s\n' "$ARCH" >&2; exit 1; }
+PLATFORM=()
+if [[ "$(uname -m)" == aarch64 ]]; then
+    [[ "$ARCH" == 87 ]] || { printf 'This unified native build supports Orin sm87 on aarch64.\n' >&2; exit 1; }
+    PLATFORM+=(-DEMBEDDED_TARGET=jetson-orin)
+fi
+for file in "$CUDA_HOME/bin/nvcc" "$TRT_PACKAGE_DIR/include/NvInfer.h" \
+    "$TRT_LIB_DIR/libnvinfer.so.10" "$TRT_LIB_DIR/libnvonnxparser.so.10"; do
+    [[ -f "$file" ]] || { printf 'Missing toolchain input: %s\n' "$file" >&2; exit 1; }
 done
-command -v cmake >/dev/null
-ARCH="${CUDA_ARCH:-sm_87}"
-ARCH="${ARCH#sm_}"
-ARCH="${ARCH#compute_}"
-[[ "$ARCH" =~ ^[0-9]+$ ]] || { printf 'Invalid CUDA_ARCH: %s\n' "$ARCH" >&2; exit 1; }
-if [[ -z "${PYTHON:-}" ]]; then PYTHON="$(command -v python || command -v python3)"; fi
 CUDA_CTK_VERSION="$("$CUDA_HOME/bin/nvcc" --version | grep -oE 'release [0-9]+\.[0-9]+' | cut -d' ' -f2)"
-printf 'SDK: %s (%s)\nPrivate SDK build: %s\nCUDA architecture: %s\n' "$LLM_SDK_DIR" "$ACTUAL_SDK" "$COSYVOICE_SDK_BUILD_DIR" "$ARCH"
-# Like Qwen, build a matching kernel/plugin pair without CuTe DSL dependencies.
-# Neither the SDK source nor its existing build directory is changed.
+printf 'SDK %s (%s)\nCUDA %s, sm%s; TensorRT headers %s, libs %s\n' "$LLM_SDK_DIR" "$EXPECTED_SDK" "$CUDA_CTK_VERSION" "$ARCH" "$TRT_PACKAGE_DIR" "$TRT_LIB_DIR"
+# The pinned SDK tests DEFINED(AARCH64_BUILD), not its truth value. Define it
+# identically on both native hosts to retain the explicit architecture (no cross toolchain).
 cmake -S "$LLM_SDK_DIR" -B "$COSYVOICE_SDK_BUILD_DIR" \
-    -DAARCH64_BUILD=OFF -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
+    -DAARCH64_BUILD=OFF -DCMAKE_CUDA_ARCHITECTURES="$ARCH" "${PLATFORM[@]}" \
     -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" -DCUDA_DIR="$CUDA_HOME" \
     -DCUDA_CTK_VERSION="$CUDA_CTK_VERSION" -DTRT_PACKAGE_DIR="$TRT_PACKAGE_DIR" \
-    -DPython3_EXECUTABLE="$PYTHON" \
-    -DENABLE_CUTE_DSL=OFF -DBUILD_UNIT_TESTS=OFF -DBUILD_PYTHON_BINDINGS=OFF \
-    -DCMAKE_BUILD_TYPE=Release
+    -DTensorRT_LIBRARY="$TRT_LIB_DIR/libnvinfer.so.10" \
+    -DTensorRT_OnnxParser_LIBRARY="$TRT_LIB_DIR/libnvonnxparser.so.10" \
+    -DPython3_EXECUTABLE="$PYTHON" -DENABLE_CUTE_DSL=OFF \
+    -DBUILD_UNIT_TESTS=OFF -DBUILD_PYTHON_BINDINGS=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build "$COSYVOICE_SDK_BUILD_DIR" --parallel "${JOBS:-2}" \
     --target edgellmKernels NvInfer_edgellm_plugin
-for file in "$EDGELLM_KERNEL_LIB" "$EDGELLM_PLUGIN_PATH"; do
-    [[ -f "$file" ]] || { printf 'Missing SDK artifact: %s\n' "$file" >&2; exit 1; }
-done
-printf 'Configuring CosyVoice owned append runtime...\n'
 cmake -S "$P" -B "$P/build/cmake" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
     -DCUDAToolkit_ROOT="$CUDA_HOME" -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
-    -DLLM_SDK_DIR="$LLM_SDK_DIR" \
-    -DTRT_PACKAGE_DIR="$TRT_PACKAGE_DIR" -DTRT_LIB_DIR="$TRT_LIB_DIR" \
-    -DEDGELLM_KERNEL_LIB="$EDGELLM_KERNEL_LIB" -DEDGELLM_PLUGIN_PATH="$EDGELLM_PLUGIN_PATH"
+    -DLLM_SDK_DIR="$LLM_SDK_DIR" -DTRT_PACKAGE_DIR="$TRT_PACKAGE_DIR" \
+    -DTRT_LIB_DIR="$TRT_LIB_DIR" -DEDGELLM_KERNEL_LIB="$EDGELLM_KERNEL_LIB" \
+    -DEDGELLM_PLUGIN_PATH="$COSYVOICE_SDK_BUILD_DIR/libNvInfer_edgellm_plugin.so"
 cmake --build "$P/build/cmake" --parallel "${JOBS:-2}"
-printf 'Built CosyVoice workers: %s/build/bin/{duplex,acoustic,tokenize}\n' "$P"
+"$PYTHON" "$P/tools/artifacts.py" record-build --arch "$ARCH"
+printf 'Fresh workers, bounded llm_build, bridge and plugin recorded in build/manifest.json\n'

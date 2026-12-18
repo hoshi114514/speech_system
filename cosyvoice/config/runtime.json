@@ -3,15 +3,15 @@
   "files": {
     "aux_bin": "cosyvoice_edge_aux.bin",
     "aux_json": "cosyvoice_edge_aux.json",
-    "voice_bin": "native/reference/voice.bin",
-    "voice_json": "native/reference/voice.json",
-    "tokenizer": "native/edge/tokenizer.json",
-    "edge_engine": "native/edge/llm.engine",
-    "edge_config": "native/edge/config.json",
-    "flow_encoder": "native/flow/flow.encoder.bf16.engine",
-    "flow_estimator": "native/flow/meanflow.estimator.bf16.engine",
-    "hift_engine": "native/hift/hift_cached_fp32.engine",
-    "hift_onnx": "native/hift/hift_cached.onnx"
+    "voice_bin": "reference/voice.bin",
+    "voice_json": "reference/voice.json",
+    "tokenizer": "tokenizer.json",
+    "edge_engine": "engines/edge/llm.engine",
+    "edge_config": "engines/edge/config.json",
+    "flow_encoder": "engines/flow/flow.encoder.bf16.engine",
+    "flow_estimator": "engines/flow/meanflow.estimator.bf16.engine",
+    "hift_engine": "engines/hift/hift_cached_fp32.engine",
+    "hift_onnx": "onnx/hift/hift_cached.onnx"
   },
   "plugin": "build/lib/libNvInfer_edgellm_plugin.so"
 }
