@@ -74,6 +74,18 @@ class NativeTTS:
             raise RuntimeError(self.failure)
         return await asyncio.wait_for(asyncio.shield(self.future(worker, kind, generation)), self.timeout)
 
+    def stderr_tail(self, worker):
+        """Capture native diagnostics before close() removes temporary files."""
+        if self.directory is None:
+            return '(native log unavailable)'
+        try:
+            with (self.directory / f'{worker}.log').open('rb') as handle:
+                handle.seek(0, os.SEEK_END)
+                handle.seek(max(0, handle.tell() - 16384))
+                return handle.read().decode('utf-8', errors='replace').strip() or '(empty native stderr)'
+        except OSError as exc:
+            return f'(cannot read native stderr: {exc})'
+
     async def pump(self, worker):
         try:
             p = self.procs[worker]
@@ -101,7 +113,10 @@ class NativeTTS:
                     await self.command('acoustic', {'op': 'text_end', 'generation': g})
                 elif kind == 'pcm_chunk':
                     await asyncio.wait_for(request['audio'].put(event), self.timeout)
-            raise RuntimeError(f'{worker} exited with code {await p.wait()}')
+            code = await p.wait()
+            raise RuntimeError(f'{worker} exited with code {code}\n'
+                               f'--- {worker} native stderr (last 16 KiB) ---\n'
+                               f'{self.stderr_tail(worker)}\n--- end native stderr ---')
         except asyncio.CancelledError:
             raise
         except Exception as exc:
