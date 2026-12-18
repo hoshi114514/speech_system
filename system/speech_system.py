@@ -151,6 +151,7 @@ class NativeTTS:
                     if not request['error'].done():
                         request['error'].set_result(RuntimeError(event.get('message', 'Native worker failed')))
                 elif worker == 'llm' and kind == 'speech_token':
+                    request.setdefault('first_speech_token_at', time.perf_counter())
                     await self.command('acoustic', {'op': 'tokens', 'generation': g, 'tokens': [event['id']]})
                 elif worker == 'llm' and kind == 'done':
                     await self.command('acoustic', {'op': 'text_end', 'generation': g})
@@ -301,8 +302,9 @@ class SpeechSystem:
     owners before admission of another request.
     """
 
-    def __init__(self, model, tts):
+    def __init__(self, model, tts, debug_timing=False):
         self.model, self.tts = model, tts
+        self.debug_timing = debug_timing
         self.lock = asyncio.Lock()
 
     async def speak(self, text, *, on_text=None, on_audio=None, max_new_tokens=256, timeout=180):
@@ -312,6 +314,12 @@ class SpeechSystem:
     async def _speak(self, text, on_text, on_audio, max_new_tokens):
         start = time.perf_counter()
         stats = {'text': '', 'samples': 0, 'chunks': 0}
+        def timing(stage, **values):
+            if self.debug_timing:
+                print('\n[timing] ' + json.dumps({'stage': stage,
+                      'since_request_ms': round((time.perf_counter() - start) * 1000, 2),
+                      **values}, ensure_ascii=False), file=sys.stderr, flush=True)
+        timing('request_start')
         stop = threading.Event()
         chunks = queue.Queue(32)
         worker = None
@@ -336,6 +344,9 @@ class SpeechSystem:
             try:
                 stream = self.model.stream_generate(text, max_new_tokens=max_new_tokens, cancel_event=stop)
                 for chunk in stream:
+                    if chunk.text:
+                        stats.setdefault('qwen_first_delta_ms', (time.perf_counter() - start) * 1000)
+                    stats['qwen_output_tokens'] = stats.get('qwen_output_tokens', 0) + len(getattr(chunk, 'token_ids', ()))
                     if chunk.finished:
                         stats['qwen_finished_ms'] = (time.perf_counter() - start) * 1000
                     put(chunk)
@@ -354,6 +365,7 @@ class SpeechSystem:
             r = await self.tts.begin()
             stats['workers'] = r['workers']
             stats['tts_ready_ms'] = (time.perf_counter() - start) * 1000
+            timing('tts_session_ready')
             generation_start = time.perf_counter()
             worker = threading.Thread(target=produce, name='speech-qwen')
             worker.start()
@@ -372,7 +384,9 @@ class SpeechSystem:
                         raise RuntimeError('Qwen stream ended without terminal chunk')
                     delta = chunk.text
                     if delta:
-                        stats.setdefault('first_text_ms', (time.perf_counter() - start) * 1000)
+                        if 'first_text_ms' not in stats:
+                            stats['first_text_ms'] = (time.perf_counter() - start) * 1000
+                            timing('first_qwen_text')
                         units += len(delta)
                         if units > 4096:
                             raise ValueError('CosyVoice text capacity exceeded (4096 characters)')
@@ -381,11 +395,16 @@ class SpeechSystem:
                         stats['text'] += delta
                         for offset in range(0, len(delta), 2048):
                             await self.tts.command('llm', {'op': 'text_delta', 'generation': r['g'], 'text': delta[offset:offset+2048]})
+                            if 'first_text_sent_ms' not in stats:
+                                stats['first_text_sent_ms'] = (time.perf_counter() - start) * 1000
+                                timing('first_text_written_to_tts_pipe')
                         await callback(on_text, delta)
                     if chunk.finished:
                         reason = chunk.reason.name
                         stats['finish_reason'] = reason
                         stats['llm_ms'] = (time.perf_counter() - generation_start) * 1000
+                        timing('qwen_terminal_consumed', reason=reason,
+                               native_stream_finished_ms=stats.get('qwen_finished_ms'))
                         if reason != 'END_ID':
                             raise RuntimeError(f'Qwen output incomplete: {reason}; partial audio may already have been delivered')
                         if not units:
@@ -406,7 +425,16 @@ class SpeechSystem:
                             pcm = wav.readframes(event['samples'])
                         if len(pcm) != event['samples'] * 2:
                             raise RuntimeError('Truncated PCM chunk')
-                        stats.setdefault('first_audio_ms', (time.perf_counter() - start) * 1000)
+                        now_ms = (time.perf_counter() - start) * 1000
+                        stats.setdefault('first_audio_ms', now_ms)
+                        gap_ms = now_ms - stats.get('last_audio_ms', now_ms)
+                        stats['last_audio_ms'] = now_ms
+                        timing('pcm_chunk_ready', index=event['index'], samples=event['samples'],
+                               audio_ms=event['samples'] / 24, gap_ms=round(gap_ms, 2))
+                        if 'first_speech_token_at' in r and 'first_speech_token_ms' not in stats:
+                            stats['first_speech_token_ms'] = (r['first_speech_token_at'] - start) * 1000
+                            timing('first_tts_speech_token_observed',
+                                   event_since_request_ms=stats['first_speech_token_ms'])
                         await callback(on_audio, pcm)
                         stats['samples'] += event['samples']
                         stats['chunks'] += 1
@@ -439,6 +467,15 @@ class SpeechSystem:
                     break
             stats['total_ms'] = (time.perf_counter() - start) * 1000
             stats['audio_before_qwen_finished'] = stats.get('first_audio_ms', float('inf')) < stats['qwen_finished_ms']
+            stats['audio_seconds'] = stats['samples'] / 24000
+            stats['rtf_e2e'] = stats['total_ms'] / 1000 / stats['audio_seconds'] if stats['audio_seconds'] else None
+            stats['qwen_generation_ms'] = stats['qwen_finished_ms'] - stats['tts_ready_ms']
+            stats['qwen_tokens_per_second'] = stats['qwen_output_tokens'] * 1000 / stats['qwen_generation_ms'] if stats['qwen_generation_ms'] > 0 else None
+            stats['text_to_first_pcm_ms'] = stats['first_audio_ms'] - stats['first_text_ms']
+            if 'first_speech_token_at' in r:
+                stats['first_speech_token_ms'] = (r['first_speech_token_at'] - start) * 1000
+                stats['speech_token_to_first_pcm_ms'] = stats['first_audio_ms'] - stats['first_speech_token_ms']
+            timing('request_complete', metrics=stats)
             stats['complete'] = True
             return stats
         finally:
@@ -475,18 +512,27 @@ async def main(args):
     memory = MemoryDebug(args.debug_memory)
     tts = NativeTTS(timeout=args.timeout, memory_debug=memory)
     try:
+        startup_at = time.perf_counter()
         memory.snapshot('before qwen load')
         model = await asyncio.to_thread(module.EdgeLLM,
             model_dir=MODEL,
             persona_path=QWEN / 'persona.md')
+        qwen_loaded_at = time.perf_counter()
         memory.snapshot('after qwen load (includes CUDA graph capture)')
         if args.drop_caches_after_qwen:
             await asyncio.to_thread(drop_file_caches)
             memory.snapshot('after post-qwen file cache reclaim')
+        tts_load_at = time.perf_counter()
         await tts.start()
+        if args.debug_timing:
+            print('[timing] ' + json.dumps({'stage': 'startup_complete',
+                  'qwen_load_ms': (qwen_loaded_at - startup_at) * 1000,
+                  'cache_reclaim_and_gap_ms': (tts_load_at - qwen_loaded_at) * 1000,
+                  'tts_load_and_warmup_ms': (time.perf_counter() - tts_load_at) * 1000}),
+                  file=sys.stderr, flush=True)
         memory.snapshot('all models ready')
         print('模型已常驻加载（无 WebSocket），音频格式：24 kHz / mono / PCM s16le。', file=sys.stderr)
-        system = SpeechSystem(model, tts)
+        system = SpeechSystem(model, tts, debug_timing=args.debug_timing)
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         request_index = 0
@@ -537,6 +583,8 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--debug-timing', action='store_true',
+                        help='Print live pipeline timing events and per-chunk arrival times')
     parser.add_argument('--drop-caches-after-qwen', action='store_true',
                         help='Sync and reclaim system-wide file page cache once before TTS; requires sudo -v')
     parser.add_argument('--debug-memory', action='store_true',
