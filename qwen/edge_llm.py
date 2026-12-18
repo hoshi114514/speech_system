@@ -22,7 +22,10 @@ DEFAULT_PERSONA_PATH = _ROOT / "persona.md"
 
 def _load_binding():
     os.environ.setdefault("EDGELLM_MMAP_EMBEDDING", "1")
-    os.environ.setdefault("EDGELLM_PLUGIN_PATH", str(_ROOT / "build/pristine-libs/libNvInfer_edgellm_plugin.so"))
+    # The SDK uses a generic variable internally; do not inherit another
+    # component's plugin selection from the launching shell.
+    os.environ["EDGELLM_PLUGIN_PATH"] = os.environ.get(
+        "QWEN_PLUGIN_PATH", str(_ROOT / "build/pristine-libs/libNvInfer_edgellm_plugin.so"))
     binding_dir = Path(os.environ.get("QWEN_BINDING_DIR", str(_ROOT / "build/qwen-owned")))
     if str(binding_dir) not in sys.path:
         sys.path.insert(0, str(binding_dir))
