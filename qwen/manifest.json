@@ -28,8 +28,8 @@
     },
     {
       "path": "env.sh",
-      "bytes": 1187,
-      "sha256": "6dc44ec86a437c0bf68f3f9c578e837f76c52791a0333e64acc7b487a1588487"
+      "bytes": 1396,
+      "sha256": "d12652aa2de60d20afe6966c15ef4c7626ed9f9dcbbc9f0b0e27229b48c1b1e1"
     },
     {
       "path": "example_chat.py",

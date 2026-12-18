@@ -6,7 +6,12 @@
 # when an unrelated command subsequently fails. Build/run entrypoints set
 # their own strict options.
 P="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-export LLM_SDK_DIR="${LLM_SDK_DIR:-$HOME/liuheng/TensorRT-Edge-LLM}"
+# Jetson deployment lives under /home/jetson/liuheng; workstation SDK is in HOME.
+if [[ "$(uname -m)" == aarch64 ]]; then
+    export LLM_SDK_DIR="${LLM_SDK_DIR:-$HOME/liuheng/TensorRT-Edge-LLM}"
+else
+    export LLM_SDK_DIR="${LLM_SDK_DIR:-$HOME/TensorRT-Edge-LLM}"
+fi
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export TRT_PACKAGE_DIR="${TRT_PACKAGE_DIR:-/usr}"
 export PYTHON="${PYTHON:-$(command -v python3)}"

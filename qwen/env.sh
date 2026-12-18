@@ -10,7 +10,12 @@ fi
 export PYTHON
 
 # Set the SDK checkout here once; all other paths are derived automatically.
-export QWEN_SDK_DIR="${QWEN_SDK_DIR:-$HOME/liuheng/TensorRT-Edge-LLM}"
+# Jetson deployment lives under /home/jetson/liuheng; workstation SDK is in HOME.
+if [[ "$(uname -m)" == aarch64 ]]; then
+    export QWEN_SDK_DIR="${QWEN_SDK_DIR:-$HOME/liuheng/TensorRT-Edge-LLM}"
+else
+    export QWEN_SDK_DIR="${QWEN_SDK_DIR:-$HOME/TensorRT-Edge-LLM}"
+fi
 export QWEN_SDK_BUILD_DIR="${QWEN_SDK_BUILD_DIR:-$ROOT/build/pristine-libs}"
 export QWEN_BINDING_DIR="${QWEN_BINDING_DIR:-$ROOT/build/qwen-owned}"
 export TRT_PACKAGE_DIR="${TRT_PACKAGE_DIR:-/usr}"
