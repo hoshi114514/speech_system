@@ -11,6 +11,7 @@ from pathlib import Path
 import queue
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -450,6 +451,24 @@ class SpeechSystem:
             await self.tts.end()
 
 
+def drop_file_caches():
+    """Explicit opt-in, system-wide page-cache reclaim; never run the model as root."""
+    print('[cache] Syncing and dropping reclaimable file pages (drop_caches=1).',
+          file=sys.stderr, flush=True)
+    os.sync()
+    if os.geteuid() == 0:
+        Path('/proc/sys/vm/drop_caches').write_text('1\n')
+    else:
+        result = subprocess.run(
+            ['sudo', '-n', 'tee', '/proc/sys/vm/drop_caches'],
+            input='1\n', text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise RuntimeError('Cannot drop file caches. Run sudo -v before launching, '
+                               'then use --drop-caches-after-qwen again. '
+                               + result.stderr.strip())
+    print('[cache] File-page cache reclaim completed.', file=sys.stderr, flush=True)
+
+
 async def main(args):
     module = load_module('speech_edge_llm', QWEN / 'edge_llm.py')
     model = None
@@ -461,6 +480,9 @@ async def main(args):
             model_dir=MODEL,
             persona_path=QWEN / 'persona.md')
         memory.snapshot('after qwen load (includes CUDA graph capture)')
+        if args.drop_caches_after_qwen:
+            await asyncio.to_thread(drop_file_caches)
+            memory.snapshot('after post-qwen file cache reclaim')
         await tts.start()
         memory.snapshot('all models ready')
         print('模型已常驻加载（无 WebSocket），音频格式：24 kHz / mono / PCM s16le。', file=sys.stderr)
@@ -515,6 +537,8 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--drop-caches-after-qwen', action='store_true',
+                        help='Sync and reclaim system-wide file page cache once before TTS; requires sudo -v')
     parser.add_argument('--debug-memory', action='store_true',
                         help='Log global CUDA/RAM memory; load TTS workers sequentially for attribution')
     parser.add_argument('--repeat', type=int, default=1, help='Repeat --text with resident models')
