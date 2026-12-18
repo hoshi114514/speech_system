@@ -74,7 +74,7 @@ bash cosyvoice/tools/build.sh 2>&1 | tee build-cosyvoice.log
 
 ## 3. 从现有 ONNX 新建全部四个 engines
 
-`build_onnx.py` / `rebuild_engines.py` 不导入 Torch、CosyVoice 或离线 exporter。HiFT 重建只需要 ONNX，不需要 hift.pt。模型根目录预先放好输入与资源；只有 `engines/` 必须不存在，拒绝覆盖。aux/reference/tokenizer 不复制进 engines，不生成 ONNX 链接。失败半成品保留供检查，不自动删除或回退。
+`build_onnx.py` / `rebuild_engines.py` 不导入 Torch、CosyVoice 或离线 exporter。HiFT 重建只需要 ONNX，不需要 hift.pt。模型根预先放好输入；可直接重复执行，已有 engines 和 fresh-artifacts.json 不阻塞。每个新 engine 成功序列化后替换原文件；开始重建后撤销旧完成记录，四项全部成功才写新记录。构建失败时保留日志和已完成产物，不冒充整套完成。不读取/修改 runtime 的 build/manifest.json，不重新编译或备份 build/；只消费现成 llm_build 和插件。aux/reference/tokenizer 与 ONNX 不复制、不改动。
 
 ```bash
 source "$COMPONENT/tools/env.sh"
@@ -91,7 +91,7 @@ MODEL_ROOT="$COMPONENT/../models/cosyvoice"
 3. BF16 MeanFlow estimator：动态 frame 64 / 512 / 1024，x/mu/cond `[1,80,F]`、mask `[1,1,F]`；其余固定输入按 ONNX 保留。
 4. FP32 cached HiFT，TF32 关闭、优化等级 2；Mel 2 / 58 / 58，noise/cache samples 960 / 27840 / 27840，严格匹配原生 cache/chunk 范围。
 
-全部构建线程 4、workspace 2 GiB；逐 engine 日志与 Flow/HiFT profile/build JSON 保存在代码目录 `logs/engines-*/`。`engines/` 只留 `edge/{llm.engine,config.json}`、`flow/{flow.encoder.bf16.engine,meanflow.estimator.bf16.engine}`、`hift/hift_cached_fp32.engine`。Edge builder 的额外 source 拷贝先写日志临时目录，逐项与 ONNX 输入比较一致后才清理；原始输入不动。模型根 `fresh-artifacts.json` 仅在四个全部成功后写，记录 build id、四 engine 哈希、唯一资源映射与 ONNX/external data 来源。
+全部构建线程 4、workspace 2 GiB；逐 engine 日志与 Flow/HiFT profile/build JSON 保存在代码目录 `logs/engines-*/`。`engines/` 只留 `edge/{llm.engine,config.json}`、`flow/{flow.encoder.bf16.engine,meanflow.estimator.bf16.engine}`、`hift/hift_cached_fp32.engine`。Edge builder 的额外 source 拷贝先写日志临时目录，逐项与 ONNX 输入比较一致后才清理；原始输入不动。模型根 `fresh-artifacts.json` 仅在四个全部成功后写，记录本次 builder/plugin 哈希、四 engine 哈希、唯一资源映射与 ONNX/external data 来源。
 
 已有重复布局可先运行 `python3 "$COMPONENT/tools/flatten_model_layout.py"` 预览，复核后显式 `--apply`。工具预检全部原哈希与目的路径，只删除内容相同的重复拷贝，移动四个新 engine，不重新构建；原 manifest 与日志保留在 `logs/layout-flatten/`。迁移不修改原 engine 的 build id；源码指纹仅保留作来源记录，不因路径变化强制重建 engine。
 
@@ -99,7 +99,7 @@ MODEL_ROOT="$COMPONENT/../models/cosyvoice"
 
 ## 4. 检查、推理及真实 WebSocket 测试
 
-默认模型为 bundle 根的 `models/cosyvoice/`（即 `$COMPONENT/../models/cosyvoice`），省略 `--output` 时 builder 写该模型根的 `engines/`，仅 engines 目标已存在就拒绝覆盖，模型根及输入允许已存在。其他新模型用 `COSYVOICE_MODEL_DIR`；显式相对值（环境变量与 JSON 一致）相对配置文件，绝对值直接使用。`COSYVOICE_CONFIG` 可指定本机配置；省略/空 `model_dir` 默认代码目录的同级 `models/cosyvoice/`。plugin 与 worker bin 始终相对代码目录 `cosyvoice/`，与启动工作目录无关。运行前校验 SDK pin、已编译 binary/plugin、四 engine 及资源完整性。源码/config 指纹和 runtime build_id 仅用于追溯，不要求与 engine 的 build_id 相同；插件需与 engine 的记录一致。纯路径或日志调整不触发 engine 重建。
+默认模型为 bundle 根的 `models/cosyvoice/`（即 `$COMPONENT/../models/cosyvoice`），省略 `--output` 时 builder 写该模型根的 `engines/`，已有 engines 可直接重建覆盖，模型根及输入允许已存在。其他新模型用 `COSYVOICE_MODEL_DIR`；显式相对值（环境变量与 JSON 一致）相对配置文件，绝对值直接使用。`COSYVOICE_CONFIG` 可指定本机配置；省略/空 `model_dir` 默认代码目录的同级 `models/cosyvoice/`。plugin 与 worker bin 始终相对代码目录 `cosyvoice/`，与启动工作目录无关。运行前校验 SDK pin、已编译 binary/plugin、四 engine 及资源完整性。源码/config 指纹和 runtime build_id 仅用于追溯，不要求与 engine 的 build_id 相同；插件需与 engine 的记录一致。纯路径或日志调整不触发 engine 重建。
 
 ```bash
 source "$COMPONENT/tools/env.sh"

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from artifacts import ROOT, ENGINES, build_manifest, digest
+from artifacts import ROOT, ENGINES, digest
 
 
 def parse_args(argv=None):
@@ -23,7 +23,7 @@ def parse_args(argv=None):
     parser.add_argument('--flow-onnx-dir', type=Path)
     parser.add_argument('--hift-onnx', type=Path)
     parser.add_argument('--output', type=Path,
-                        help='New/nonexistent engine directory, exactly <model-root>/engines')
+                        help='Engine directory to rebuild/overwrite, exactly <model-root>/engines')
     args = parser.parse_args(argv)
     args.edge_onnx_dir = args.edge_onnx_dir or args.model_root / 'onnx/edge/llm'
     args.flow_onnx_dir = args.flow_onnx_dir or args.model_root / 'onnx/flow'
@@ -47,9 +47,7 @@ def publish_edge(staging, output, source):
             raise RuntimeError(f'Unrecognized/changed SDK copy; retained for inspection: {path}')
     for name in sorted(required):
         destination = output / name
-        if destination.exists():
-            raise FileExistsError(destination)
-        (staging / name).rename(destination)
+        (staging / name).replace(destination)
     # Only redundant SDK-generated copies; ONNX inputs stay untouched.
     for path in staging.iterdir():
         path.unlink()
@@ -60,13 +58,15 @@ def main():
     args = parse_args()
     model = args.model_root.expanduser().resolve()
     output = args.output.expanduser().resolve()
-    if output.exists():
-        raise FileExistsError(f'Fresh engine output required, refusing {output}')
     if output != model / 'engines':
         raise ValueError('--output must be <model-root>/engines; resources stay at the model root')
-    if (model / 'fresh-artifacts.json').exists():
-        raise FileExistsError(f'Refusing to replace existing model evidence: {model}/fresh-artifacts.json')
-    build = build_manifest()
+    # Consume build.sh outputs, but do not validate or modify its source/runtime
+    # manifest: model construction and native compilation are separate steps.
+    builder = ROOT / 'build/bin/llm_build'
+    plugin = ROOT / 'build/lib/libNvInfer_edgellm_plugin.so'
+    for path in (builder, plugin):
+        if not path.is_file():
+            raise FileNotFoundError(f'Missing compiled tool: {path}; run tools/build.sh first')
     edge = args.edge_onnx_dir.expanduser().resolve()
     flow = args.flow_onnx_dir.expanduser().resolve()
     hift = args.hift_onnx.expanduser().resolve()
@@ -84,9 +84,12 @@ def main():
         raise ValueError('HiFT source must match runtime onnx/hift/hift_cached.onnx; no link/copy is created')
     import onnx
     onnx.checker.check_model(str(edge / 'model.onnx'))
-    output.mkdir()
+    output.mkdir(exist_ok=True)
     for directory in ('edge', 'flow', 'hift'):
-        (output / directory).mkdir()
+        (output / directory).mkdir(exist_ok=True)
+    # Once any engine may be replaced, the old all-complete record is stale.
+    # Remove only this generated marker; ONNX/resources and runtime build stay intact.
+    (model / 'fresh-artifacts.json').unlink(missing_ok=True)
     (ROOT / 'logs').mkdir(exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix='engines-', dir=ROOT / 'logs'))
     # Keep SDK's temporary source copies outside engines/. Retain failures for inspection.
@@ -106,8 +109,8 @@ def main():
         ('hift', [sys.executable, str(ROOT / 'tools/build_onnx.py'), 'hift', '--onnx', str(hift),
                   '--output', str(files['hift_engine'])]),
     ]
-    evidence = {'build_id': build['build_id'], 'sdk_commit': build['sdk_commit'],
-                'plugin_sha256': digest(ROOT / 'build/lib/libNvInfer_edgellm_plugin.so'),
+    evidence = {'builder_sha256': digest(builder),
+                'plugin_sha256': digest(plugin),
                 'inputs': {str(p): digest(p) for p in needed}, 'stages': [], 'logs': str(logs)}
     for path in edge.glob('*.data'):
         evidence['inputs'][str(path)] = digest(path)
@@ -127,8 +130,10 @@ def main():
     evidence['engines'] = {k: digest(files[k]) for k in ENGINES}
     evidence['resources'] = {k: digest(v) for k, v in files.items() if k not in ENGINES}
     evidence['paths'] = config['files']
-    with (model / 'fresh-artifacts.json').open('x') as stream:
-        stream.write(json.dumps(evidence, indent=2) + '\n')
+    marker = model / 'fresh-artifacts.json'
+    temporary = marker.with_suffix('.json.tmp')
+    temporary.write_text(json.dumps(evidence, indent=2) + '\n')
+    temporary.replace(marker)
     print(f'ALL four engines complete: {model}/fresh-artifacts.json', flush=True)
 
 

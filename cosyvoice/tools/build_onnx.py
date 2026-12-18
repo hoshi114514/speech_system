@@ -10,8 +10,6 @@ import time
 
 def build(kind, onnx, output):
     import tensorrt as trt
-    if output.exists():
-        raise FileExistsError(f'Refusing to overwrite engine: {output}')
     if not onnx.is_file():
         raise FileNotFoundError(onnx)
     logger = trt.Logger(trt.Logger.INFO)
@@ -70,8 +68,11 @@ def build(kind, onnx, output):
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
         raise RuntimeError(f'{kind} engine build failed; no old engine fallback')
-    with output.open('xb') as stream:
+    # Keep the previous engine until its replacement has successfully serialized.
+    temporary = output.with_name(output.name + '.tmp')
+    with temporary.open('wb') as stream:
         stream.write(bytes(serialized))
+    temporary.replace(output)
     result = {'kind': kind, 'trt': trt.__version__, 'seconds': time.monotonic() - start,
               'bytes': output.stat().st_size, 'profiles': shapes, 'threads': 4,
               'workspace': 2 << 30, 'fp16': False, 'bf16': kind != 'hift',

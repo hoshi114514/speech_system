@@ -97,11 +97,69 @@ class PipelineGuards(unittest.TestCase):
         self.assertEqual(rebuild_engines.parse_args([]).output, ROOT.parent / 'models/cosyvoice/engines')
         self.assertEqual(rebuild_engines.parse_args(args).output, Path('resources/engines'))
         with tempfile.TemporaryDirectory() as tmp:
-            with patch('sys.argv', ['rebuild_engines.py', *args, '--output', tmp]), \
-                    patch.object(rebuild_engines, 'build_manifest') as build:
-                with self.assertRaises(FileExistsError):
+            with patch('sys.argv', ['rebuild_engines.py', *args, '--output', tmp]):
+                with self.assertRaises(ValueError):
                     rebuild_engines.main()
-                build.assert_not_called()
+
+    def test_rebuild_overwrites_outputs_without_runtime_manifest(self):
+        import types
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'code'
+            model = Path(tmp) / 'model'
+            (root / 'build/bin').mkdir(parents=True)
+            (root / 'build/lib').mkdir()
+            (root / 'config').mkdir()
+            (root / 'build/bin/llm_build').write_bytes(b'builder')
+            (root / 'build/lib/libNvInfer_edgellm_plugin.so').write_bytes(b'plugin')
+            paths = {'aux_bin': 'aux.bin', 'aux_json': 'aux.json',
+                     'voice_bin': 'reference/voice.bin', 'voice_json': 'reference/voice.json',
+                     'tokenizer': 'tokenizer.json', 'hift_onnx': 'onnx/hift/hift_cached.onnx',
+                     'edge_engine': 'engines/edge/llm.engine', 'edge_config': 'engines/edge/config.json',
+                     'flow_encoder': 'engines/flow/flow.encoder.bf16.engine',
+                     'flow_estimator': 'engines/flow/meanflow.estimator.bf16.engine',
+                     'hift_engine': 'engines/hift/hift_cached_fp32.engine'}
+            for name in [*paths.values(), 'onnx/edge/llm/model.onnx',
+                         'onnx/edge/llm/config.json', 'onnx/edge/llm/tokenizer.json',
+                         'onnx/flow/flow_encoder_bf16.onnx', 'onnx/flow/meanflow_estimator_bf16.onnx']:
+                p = model / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b'old')
+            (root / 'config/runtime.json').write_text(json.dumps({'files': paths}))
+            marker = model / 'fresh-artifacts.json'
+            calls = []
+            def run(command, **kwargs):
+                self.assertFalse(marker.exists(), 'Old completion marker must be invalidated')
+                calls.append(command)
+                if '--engineDir' in command:
+                    staging = Path(command[command.index('--engineDir') + 1])
+                    (staging / 'llm.engine').write_bytes(b'new')
+                    (staging / 'config.json').write_bytes(b'new config')
+                else:
+                    engine = Path(command[command.index('--output') + 1])
+                    engine.write_bytes(b'new')
+                    engine.with_suffix('.build.json').write_text('{}')
+            fake_onnx = types.SimpleNamespace(checker=types.SimpleNamespace(check_model=lambda p: None))
+            for _ in range(2):
+                marker.write_text('{"old": true}')
+                with patch.object(rebuild_engines, 'ROOT', root), \
+                        patch('sys.argv', ['rebuild_engines.py', '--model-root', str(model)]), \
+                        patch.dict('sys.modules', {'onnx': fake_onnx}), \
+                        patch.object(rebuild_engines.subprocess, 'run', side_effect=run):
+                    rebuild_engines.main()
+                for name in artifacts.ENGINES:
+                    self.assertEqual((model / paths[name]).read_bytes(), b'new')
+                self.assertIn('plugin_sha256', json.loads(marker.read_text()))
+                self.assertFalse((root / 'build/manifest.json').exists())
+            self.assertEqual(len(calls), 8)
+            self.assertEqual((model / 'aux.bin').read_bytes(), b'old')
+            # A failed stage must not leave the old all-complete record in place.
+            with patch.object(rebuild_engines, 'ROOT', root), \
+                    patch('sys.argv', ['rebuild_engines.py', '--model-root', str(model)]), \
+                    patch.dict('sys.modules', {'onnx': fake_onnx}), \
+                    patch.object(rebuild_engines.subprocess, 'run', side_effect=RuntimeError('build failed')):
+                with self.assertRaises(RuntimeError):
+                    rebuild_engines.main()
+            self.assertFalse(marker.exists())
 
     def test_flat_runtime_files(self):
         files = json.loads((ROOT / 'config/runtime.json').read_text())['files']
