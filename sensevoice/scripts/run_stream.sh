@@ -4,9 +4,10 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUNNER="${RUNNER:-$ROOT/sensevoice/build/native/sensevoice-run}"
-ENGINE="${ENGINE:-$ROOT/models/engines/ffn_awq_bf16_fsmnfp32.engine}"
+MODEL_DIR="${MODEL_DIR:-${SENSEVOICE_MODEL_DIR:-$ROOT/models/sensevoice}}"
+ENGINE="${ENGINE:-$MODEL_DIR/engines/ffn_awq_bf16_fsmnfp32.engine}"
 PLUGIN="${PLUGIN:-$ROOT/sensevoice/build/ffn_w4bf16_edge/libsensevoice_ffn_w4bf16.so}"
-FRONTEND="${FRONTEND:-$ROOT/models/assets/frontend.json}"
+FRONTEND="${FRONTEND:-$MODEL_DIR/assets/frontend.json}"
 for path in "$RUNNER" "$ENGINE" "$PLUGIN" "$FRONTEND"; do
   if [[ ! -f "$path" ]]; then printf 'Missing runtime asset: %s\n' "$path" >&2; exit 2; fi
 done

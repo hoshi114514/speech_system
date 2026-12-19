@@ -4,9 +4,10 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 : "${TRT_PYTHON:?Set TRT_PYTHON to the Python with matching TensorRT installed}"
-ONNX="${ONNX:-$ROOT/models/sensevoice_ffn_awq_bf16_fsmnfp32.onnx}"
+MODEL_DIR="${MODEL_DIR:-$ROOT/models/sensevoice}"
+ONNX="${ONNX:-$MODEL_DIR/sensevoice_ffn_awq_bf16_fsmnfp32.onnx}"
 PLUGIN="${PLUGIN:-$ROOT/sensevoice/build/ffn_w4bf16_edge/libsensevoice_ffn_w4bf16.so}"
-ENGINE="${ENGINE:-$ROOT/models/engines/ffn_awq_bf16_fsmnfp32.engine}"
+ENGINE="${ENGINE:-$MODEL_DIR/engines/ffn_awq_bf16_fsmnfp32.engine}"
 MAX_FRAMES="${MAX_FRAMES:-480}"
 WORKSPACE_MIB="${WORKSPACE_MIB:-256}"
 BUILD_TIMEOUT_SECONDS="${BUILD_TIMEOUT_SECONDS:-300}"

@@ -3,12 +3,12 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${PYTHON:-python3}"
-SKIP_ENGINE=0
+# Source build only. Model conversion is separate: bash build_engine.sh.
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --skip-engine) SKIP_ENGINE=1; shift ;;
-    --python) PYTHON="$2"; shift 2 ;;
-    -h|--help) printf 'Usage: bash build.sh [--python /path/to/python] [--skip-engine]\nModels remain in ../models. No downloads or pip installs.\n'; exit 0 ;;
+    --skip-engine) shift ;; # Legacy compatibility; this script never builds engines.
+    --python) [[ $# -ge 2 ]] || { printf 'Missing --python value\n' >&2; exit 2; }; PYTHON="$2"; shift 2 ;;
+    -h|--help) printf 'Usage: bash build.sh [--python /path/to/python]\nBuild C++/Python binding and plugin only. Build the model separately with bash build_engine.sh.\n'; exit 0 ;;
     *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
@@ -48,13 +48,4 @@ mkdir -p "$PLUGIN_DIR"
  "$TRT_LIBRARY" -Xlinker -rpath -Xlinker "$(dirname -- "$TRT_LIBRARY")" \
  -o "$PLUGIN_DIR/libsensevoice_ffn_w4bf16.so"
 "$PYTHON" -c "import sys;sys.path.insert(0, '$ROOT/build/python');import _sensevoice_runtime;print('Python binding import passed')"
-if [[ "$SKIP_ENGINE" -eq 0 ]]; then
- "$PYTHON" -c 'import tensorrt,onnx' || { printf 'Engine build requires onnx and matching TensorRT in the selected Python. Nothing was installed automatically.\n' >&2; exit 2; }
- ENGINE="$ROOT/../models/engines/ffn_awq_bf16_fsmnfp32.engine"
- if [[ -f "$ENGINE" ]]; then
-  printf 'Existing engine preserved: %s\nRemove/move desktop artifacts before Jetson build; existing engine was NOT rebuilt.\n' "$ENGINE"
- else
-  TRT_PYTHON="$PYTHON" bash "$ROOT/scripts/build_awq_bf16_engine.sh"
- fi
-fi
-printf 'Done. Source dependencies bundled; binaries in sensevoice/build; models in ../models.\n'
+printf 'Code build complete. Model was not compiled. Next: bash build_engine.sh\n'

@@ -69,8 +69,9 @@ class StreamingASR:
         ):
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError(f"{name} must be an integer in [{low},{high}]")
-        self.engine = _path(engine, "SENSEVOICE_ENGINE", _ROOT.parent / "models/engines/ffn_awq_bf16_fsmnfp32.engine")
-        self.frontend = _path(frontend, "SENSEVOICE_FRONTEND", _ROOT.parent / "models/assets/frontend.json")
+        model_dir = _path(None, "SENSEVOICE_MODEL_DIR", _ROOT.parent / "models/sensevoice")
+        self.engine = _path(engine, "SENSEVOICE_ENGINE", model_dir / "engines/ffn_awq_bf16_fsmnfp32.engine")
+        self.frontend = _path(frontend, "SENSEVOICE_FRONTEND", model_dir / "assets/frontend.json")
         self.plugin = _path(plugin, "SENSEVOICE_PLUGIN", _ROOT / "build/ffn_w4bf16_edge/libsensevoice_ffn_w4bf16.so")
         self.binding_dir = _path(binding_dir, "SENSEVOICE_BINDING_DIR", _ROOT / "build/python")
         binding = _load_binding(self.binding_dir)
