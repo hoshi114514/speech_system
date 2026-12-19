@@ -76,7 +76,8 @@ class MemoryDebug:
 class NativeTTS:
     """Retain the existing C++ CUDA owners; communicate over anonymous pipes."""
 
-    def __init__(self, root=COSY, config=None, timeout=180, memory_debug=None):
+    def __init__(self, root=COSY, config=None, timeout=180, memory_debug=None, reclaim_caches=False):
+        self.reclaim_caches = reclaim_caches
         self.memory_debug = memory_debug or MemoryDebug()
         self.root = Path(root).resolve()
         self.config = Path(config or os.environ.get('COSYVOICE_CONFIG', self.root / 'config/runtime.json')).resolve()
@@ -221,9 +222,12 @@ class NativeTTS:
                     str(executable), *args, stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE, stderr=stderr, env=env, limit=262144)
             self.tasks.append(asyncio.create_task(self.pump(worker)))
-            if self.memory_debug.enabled:
+            if self.memory_debug.enabled or self.reclaim_caches:
                 await self.ack(worker, 'global_ready', 0)
                 self.memory_debug.snapshot(f'after cosyvoice {worker} ready (load + warmup)')
+                if self.reclaim_caches:
+                    await asyncio.to_thread(drop_file_caches)
+                    self.memory_debug.snapshot(f'after cosyvoice {worker} file cache reclaim')
         await asyncio.gather(*(self.ack(w, 'global_ready', 0) for w in self.procs))
 
     async def begin(self):
@@ -513,7 +517,8 @@ async def main(args):
     audio_inputs = None
     source = None
     memory = MemoryDebug(args.debug_memory)
-    tts = NativeTTS(timeout=args.timeout, memory_debug=memory)
+    tts = NativeTTS(timeout=args.timeout, memory_debug=memory,
+                    reclaim_caches=args.drop_caches_after_qwen)
     try:
         startup_at = time.perf_counter()
         memory.snapshot('before qwen load')
@@ -539,6 +544,9 @@ async def main(args):
             began = time.perf_counter()
             asr = await asyncio.to_thread(NativeASR, silence_ms=args.asr_silence_ms)
             memory.snapshot('after sensevoice load')
+            if args.drop_caches_after_qwen:
+                await asyncio.to_thread(drop_file_caches)
+                memory.snapshot('after sensevoice file cache reclaim')
             if args.debug_timing:
                 print('[timing] ' + json.dumps({'stage': 'asr_loaded', 'load_ms': (time.perf_counter()-began)*1000}), file=sys.stderr)
             source = wav_source(args.asr_wav) if args.asr_wav else microphone_source(args.input_device)
@@ -615,8 +623,8 @@ if __name__ == '__main__':
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--debug-timing', action='store_true',
                         help='Print live pipeline timing events and per-chunk arrival times')
-    parser.add_argument('--drop-caches-after-qwen', action='store_true',
-                        help='Sync and reclaim system-wide file page cache once before TTS; requires sudo -v')
+    parser.add_argument('--drop-caches-after-qwen', '--drop-caches-after-load', action='store_true',
+                        help='Sync/reclaim system-wide file cache after Qwen, each TTS worker and ASR load; requires sudo -v')
     parser.add_argument('--debug-memory', action='store_true',
                         help='Log global CUDA/RAM memory; load TTS workers sequentially for attribution')
     parser.add_argument('--repeat', type=int, default=1, help='Repeat --text with resident models')
