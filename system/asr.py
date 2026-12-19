@@ -1,0 +1,110 @@
+"""Integration with the official SenseVoice Python entrypoint; no custom native bridge."""
+import asyncio
+import array
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import wave
+
+BASE = Path(__file__).resolve().parent
+PROJECT = BASE.parent
+
+
+class NativeASR:
+    """System-side configuration only; inference is owned by edge_asr.StreamingASR."""
+    def __init__(self, *, engine=None, frontend=None, silence_ms=600):
+        root = Path(os.environ.get("SENSEVOICE_ROOT", PROJECT / "sensevoice")).expanduser().resolve()
+        model = Path(os.environ.get("SENSEVOICE_MODEL_DIR", PROJECT / "models/sensevoice")).expanduser().resolve()
+        spec = importlib.util.spec_from_file_location("speech_edge_asr", root / "edge_asr.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.runtime = module.StreamingASR(
+            engine=engine or os.environ.get("SENSEVOICE_ENGINE", model / "engines/ffn_awq_bf16_fsmnfp32.engine"),
+            frontend=frontend or os.environ.get("SENSEVOICE_FRONTEND", model / "assets/frontend.json"),
+            plugin=os.environ.get("SENSEVOICE_PLUGIN", os.environ.get("SENSEVOICE_PLUGIN_PATH", root / "build/ffn_w4bf16_edge/libsensevoice_ffn_w4bf16.so")),
+            binding_dir=os.environ.get("SENSEVOICE_BINDING_DIR", root / "build/python"),
+            partial=True, silence_ms=silence_ms)
+
+    def accept(self, pcm):
+        if not isinstance(pcm, bytes) or len(pcm) % 2:
+            raise ValueError("PCM must be bytes containing whole PCM16LE samples")
+        return self.runtime.accept_pcm16(pcm)
+
+    def finish(self):
+        return self.runtime.finish()
+
+    def close(self):
+        self.runtime.close()
+
+
+def wav_chunks(path, chunk_samples=1600):
+    with wave.open(str(path), 'rb') as wav:
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, 16000, 'NONE'):
+            raise ValueError('ASR WAV must be uncompressed PCM16 mono 16000 Hz')
+        while pcm := wav.readframes(chunk_samples):
+            yield pcm
+
+
+async def asr_texts(asr, chunks, debug_timing=False):
+    """Consume async PCM chunks. Emit each final segment once; EOS flushes once."""
+    started = time.perf_counter()
+    # The caller owns source cleanup (notably the microphone stream).
+    async for pcm in chunks:
+        began = time.perf_counter()
+        results = await asyncio.to_thread(asr.accept, pcm)
+        for result in results:
+            if debug_timing:
+                print('[timing] ' + json.dumps({'stage': 'asr_final' if result['is_final'] else 'asr_partial',
+                      'since_asr_start_ms': (time.perf_counter() - started) * 1000,
+                      'accept_ms': (time.perf_counter() - began) * 1000, **result}, ensure_ascii=False), file=sys.stderr)
+            if result['is_final'] and result['text'].strip():
+                yield result['text']
+    for result in await asyncio.to_thread(asr.finish):
+        if debug_timing:
+            print('[timing] ' + json.dumps({'stage': 'asr_eos_final', **result}, ensure_ascii=False), file=sys.stderr)
+        if result['is_final'] and result['text'].strip():
+            yield result['text']
+
+
+async def wav_source(path, chunk_samples=1600):
+    # File replay is unpaced; timestamps do not represent microphone latency.
+    for pcm in wav_chunks(path, chunk_samples):
+        yield pcm
+        await asyncio.sleep(0)
+
+
+async def microphone_source(device=None):
+    try:
+        import sounddevice as sd
+    except ImportError as exc:
+        raise RuntimeError('Microphone mode needs sounddevice + PortAudio; WAV mode does not') from exc
+    loop = asyncio.get_running_loop()
+    queue = asyncio.Queue(maxsize=50)
+    failed = loop.create_future()
+    def deliver(pcm, status):
+        if failed.done():
+            return
+        if status or queue.full():
+            failed.set_result(RuntimeError(f'Microphone overflow/status: {status}; stopping rather than dropping PCM'))
+        else:
+            queue.put_nowait(pcm)
+    def callback(indata, frames, time_info, status):
+        loop.call_soon_threadsafe(deliver, bytes(indata), str(status) if status else '')
+    with sd.RawInputStream(samplerate=16000, channels=1, dtype='int16',
+                           blocksize=1600, device=device, callback=callback):
+        while True:
+            get = asyncio.create_task(queue.get())
+            try:
+                done, _ = await asyncio.wait([get, failed], return_when=asyncio.FIRST_COMPLETED)
+                if failed in done:
+                    raise failed.result()
+                pcm = get.result()
+                if sys.byteorder != 'little':
+                    samples = array.array('h'); samples.frombytes(pcm); samples.byteswap(); pcm = samples.tobytes()
+                yield pcm
+            finally:
+                get.cancel()
+                await asyncio.gather(get, return_exceptions=True)

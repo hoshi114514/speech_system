@@ -1,0 +1,6 @@
+# Baseline environment (Python 3.10): overlay an existing matching Torch/FunASR
+# installation using venv --system-site-packages; do not upgrade existing envs.
+onnx==1.16.0
+# AWQ dependency candidate, installation/execution pending permission and testing:
+# nvidia-modelopt==0.19.0
+# Never treat the checkpoint calibration script as a validated packed-INT4 exporter.

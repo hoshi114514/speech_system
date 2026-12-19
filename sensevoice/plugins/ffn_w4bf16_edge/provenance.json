@@ -1,0 +1,22 @@
+{
+  "source": "/home/liuheng/Cosyvoice_jetson/benchmark/ffn_w4bf16_edge_tiles",
+  "changes": [
+    "Explicit K/N guards adapted to SenseVoice 512/2048 and 2048/512",
+    "Unique plugin name/namespace",
+    "Edge64 four-stage kernel algorithm unchanged"
+  ],
+  "license": "Apache-2.0 notices retained; original .inc comments retained",
+  "files": [
+    {
+      "file": "ffn_edge_plugin.cu",
+      "source_sha256": "16f01be5dc071c835293053f071ee97eb7bfb6f17445897d5d2126723778efa9",
+      "adapted_sha256": "77c4f07ea05ff37d7f7d0b60ea7d88df97d7baf7ac3d0aae9d4b556d88808e16"
+    },
+    {
+      "file": "edge_kernel.inc",
+      "source_sha256": "3ef451fa8b2af25769075b3d684931db70d571f014aa52cc350e29b38a3e3888",
+      "adapted_sha256": "81ba84045bf354d43416be38ff26e48b3582054b22b7f5d26175c98c92dbea6a"
+    }
+  ],
+  "jetson_verified": false
+}

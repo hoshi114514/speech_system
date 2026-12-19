@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "status": "reference_dev_passed_single_attention_dynamic_build_passed_full_engine_pending",
+  "strategy": "same_AWQ_FFN_INT4_BF16_uniform_BF16_attention",
+  "AWQ_checkpoint": "models/quantization/ffn_awq_bf16_v2/ffn_awq_bf16.pt",
+  "AWQ_checkpoint_sha256": "3c803a568037a11f7c8cb65ab9ad9c596451627cffbff384618baaaf4eb69073",
+  "onnx": "models/sensevoice_ffn_awq_bf16_attbf16.onnx",
+  "onnx_sha256": "79aa89c161fb081a9ddc01931975d0bbe4e3cf013eb7e9d3a9996f4fdc99a336",
+  "onnx_bytes": 281771539,
+  "attention_dtype": "BF16_all_graph_visible_floating_tensors",
+  "internal_accumulation": "implementation_dependent_not_forced_BF16",
+  "FFN_AWQ_state": "all_139_layers_bitwise_unchanged",
+  "protected_FP32": ["encoder.encoders.48.feed_forward.w_2", "ctc.ctc_lo", "external_LayerNorm_internal_compute"],
+  "dev_reference_CER": "42/1463 = 2.8708%",
+  "dev_logits_finite": true,
+  "single_attention_dynamic_builder_seconds": 88.25679157115519,
+  "single_attention_fixed_T128_builder_seconds": 29.45525582972914,
+  "full_engine": "models/engines/ffn_awq_bf16_attbf16.engine",
+  "full_build_timeout_seconds": 300,
+  "full_native_CER_verified": false,
+  "working_FP32_fallback_engine_preserved": "models/engines/ffn_awq_bf16_attfp32.engine",
+  "Jetson_memory_verified": false
+}

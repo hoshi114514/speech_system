@@ -509,6 +509,9 @@ def drop_file_caches():
 async def main(args):
     module = load_module('speech_edge_llm', QWEN / 'edge_llm.py')
     model = None
+    asr = None
+    audio_inputs = None
+    source = None
     memory = MemoryDebug(args.debug_memory)
     tts = NativeTTS(timeout=args.timeout, memory_debug=memory)
     try:
@@ -531,13 +534,29 @@ async def main(args):
                   'tts_load_and_warmup_ms': (time.perf_counter() - tts_load_at) * 1000}),
                   file=sys.stderr, flush=True)
         memory.snapshot('all models ready')
+        if args.asr_wav or args.microphone:
+            from asr import NativeASR, asr_texts, wav_source, microphone_source
+            began = time.perf_counter()
+            asr = await asyncio.to_thread(NativeASR, silence_ms=args.asr_silence_ms)
+            memory.snapshot('after sensevoice load')
+            if args.debug_timing:
+                print('[timing] ' + json.dumps({'stage': 'asr_loaded', 'load_ms': (time.perf_counter()-began)*1000}), file=sys.stderr)
+            source = wav_source(args.asr_wav) if args.asr_wav else microphone_source(args.input_device)
+            audio_inputs = asr_texts(asr, source, args.debug_timing)
         print('模型已常驻加载（无 WebSocket），音频格式：24 kHz / mono / PCM s16le。', file=sys.stderr)
         system = SpeechSystem(model, tts, debug_timing=args.debug_timing)
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         request_index = 0
         while True:
-            text = args.text if args.text is not None else await asyncio.to_thread(input, '\n输入文本（/quit 退出）：')
+            if audio_inputs is not None:
+                try:
+                    text = await audio_inputs.__anext__()
+                except StopAsyncIteration:
+                    break
+                print('\n[asr final] ' + text, file=sys.stderr, flush=True)
+            else:
+                text = args.text if args.text is not None else await asyncio.to_thread(input, '\n输入文本（/quit 退出）：')
             if text.strip() == '/quit':
                 break
             if not text.strip():
@@ -571,6 +590,12 @@ async def main(args):
         memory.snapshot('failure before cleanup (failed worker may already have freed memory)')
         raise
     finally:
+        if audio_inputs is not None:
+            await audio_inputs.aclose()
+        if source is not None:
+            await source.aclose()
+        if asr is not None:
+            await asyncio.to_thread(asr.close)
         await tts.close()
         if model:
             await asyncio.to_thread(model.close)
@@ -579,7 +604,12 @@ async def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--text', help='Single request; omit for persistent interactive mode')
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument('--text', help='Single text request; omit for interactive mode')
+    inputs.add_argument('--asr-wav', help='Stream PCM16 mono 16kHz WAV through native ASR')
+    inputs.add_argument('--microphone', action='store_true', help='Capture 16kHz mono microphone via sounddevice')
+    parser.add_argument('--input-device', help='sounddevice input device name')
+    parser.add_argument('--asr-silence-ms', type=int, default=600)
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--timeout', type=float, default=180)

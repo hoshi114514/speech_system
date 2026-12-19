@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "strategy": "awq_w4a16_with_fp32_sensitive_paths",
+  "weight_quantization": {
+    "algorithm": "awq_lite",
+    "bits": 4,
+    "group_size": 128,
+    "symmetric": true,
+    "activation_dtype": "float16",
+    "output_dtype": "float16"
+  },
+  "fp32_linears": [
+    "encoder.encoders.48.feed_forward.w_2",
+    "ctc.ctc_lo"
+  ],
+  "fp32_operations": [
+    "residual stream",
+    "LayerNorm",
+    "QK scores",
+    "softmax",
+    "FSMN branch addition",
+    "attention branch addition"
+  ],
+  "selection_split": "dev",
+  "final_evaluation_split": "test",
+  "max_absolute_cer_increase": 0.01,
+  "fallback_order": ["int8_if_backend_validated", "floating_point"],
+  "require_finite_logits": true
+}
