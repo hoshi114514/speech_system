@@ -35,19 +35,51 @@ def load_module(name, path):
 class MemoryDebug:
     """Optional global CUDA/RAM snapshots; no Torch dependency."""
 
-    def __init__(self, enabled=False):
-        self.enabled = enabled
+    def __init__(self, enabled=False, log_path=None, interval_ms=100):
+        self.enabled = enabled or log_path is not None
         self.previous = None
+        self.phase = 'startup'
+        self.lock = threading.RLock()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.started = time.perf_counter()
+        self.minimum = None
+        self.samples = 0
+        self.cuda_lib = None
+        self.interval = interval_ms / 1000
+        self.log = None
+        if log_path is not None:
+            path = Path(log_path).expanduser().resolve()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.log = path.open('x', encoding='utf-8')
+            print(f'[memory] Background memory log: {path}', file=sys.stderr, flush=True)
+            self.thread = threading.Thread(target=self._sample_loop, name='memory-sampler', daemon=True)
+            self.thread.start()
+
+    def _sample_loop(self):
+        while not self.stop_event.is_set():
+            self.snapshot(None)
+            self.stop_event.wait(self.interval)
 
     def snapshot(self, stage):
         if not self.enabled:
             return
+        with self.lock:
+            if stage is not None:
+                self.phase = stage
+            self._snapshot(stage)
+
+    def _snapshot(self, stage):
         import ctypes
         import ctypes.util
-        row = {'stage': stage, 'pid': os.getpid()}
+        row = {'stage': self.phase, 'kind': 'sample' if stage is None else 'event',
+               'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+               'elapsed_ms': round((time.perf_counter() - self.started) * 1000, 2),
+               'pid': os.getpid()}
         try:
-            lib = ctypes.CDLL(ctypes.util.find_library('cudart') or 'libcudart.so.12')
-            fn = lib.cudaMemGetInfo
+            if self.cuda_lib is None:
+                self.cuda_lib = ctypes.CDLL(ctypes.util.find_library('cudart') or 'libcudart.so.12')
+            fn = self.cuda_lib.cudaMemGetInfo
             fn.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
             fn.restype = ctypes.c_int
             free, total = ctypes.c_size_t(), ctypes.c_size_t()
@@ -66,11 +98,28 @@ class MemoryDebug:
             row['cuda_query_error'] = str(exc)
         try:
             fields = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
-            for key in ('MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'):
-                row[key + '_MiB'] = round(int(fields[key].split()[0]) / 1024, 1)
+            for key in ('MemTotal', 'MemFree', 'MemAvailable', 'Cached', 'Shmem', 'CmaFree', 'SwapTotal', 'SwapFree'):
+                if key in fields:
+                    row[key + '_MiB'] = round(int(fields[key].split()[0]) / 1024, 1)
         except Exception as exc:
             row['ram_query_error'] = str(exc)
-        print('[memory] ' + json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+        self.samples += 1
+        if 'cuda_free_MiB' in row and (self.minimum is None or row['cuda_free_MiB'] < self.minimum['cuda_free_MiB']):
+            self.minimum = row.copy()
+        stream = self.log if self.log is not None else sys.stderr
+        print('[memory] ' + json.dumps(row, ensure_ascii=False), file=stream, flush=True)
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join()
+        if self.log is not None:
+            with self.lock:
+                print('[memory-summary] ' + json.dumps({'samples': self.samples,
+                      'interval_ms': self.interval * 1000, 'minimum_cuda_free': self.minimum},
+                      ensure_ascii=False), file=self.log, flush=True)
+                self.log.close()
+                self.log = None
 
 
 class NativeTTS:
@@ -306,8 +355,9 @@ class SpeechSystem:
     owners before admission of another request.
     """
 
-    def __init__(self, model, tts, debug_timing=False):
+    def __init__(self, model, tts, debug_timing=False, memory_debug=None):
         self.model, self.tts = model, tts
+        self.memory_debug = memory_debug
         self.debug_timing = debug_timing
         self.lock = asyncio.Lock()
 
@@ -319,6 +369,8 @@ class SpeechSystem:
         start = time.perf_counter()
         stats = {'text': '', 'samples': 0, 'chunks': 0}
         def timing(stage, **values):
+            if self.memory_debug is not None and stage != 'pcm_chunk_ready':
+                self.memory_debug.snapshot(stage)
             if self.debug_timing:
                 print('\n[timing] ' + json.dumps({'stage': stage,
                       'since_request_ms': round((time.perf_counter() - start) * 1000, 2),
@@ -516,7 +568,7 @@ async def main(args):
     asr = None
     audio_inputs = None
     source = None
-    memory = MemoryDebug(args.debug_memory)
+    memory = MemoryDebug(args.debug_memory, args.memory_log, args.memory_interval_ms)
     tts = NativeTTS(timeout=args.timeout, memory_debug=memory,
                     reclaim_caches=args.drop_caches_after_qwen)
     try:
@@ -552,13 +604,14 @@ async def main(args):
             source = wav_source(args.asr_wav) if args.asr_wav else microphone_source(args.input_device)
             audio_inputs = asr_texts(asr, source, args.debug_timing)
         print('模型已常驻加载（无 WebSocket），音频格式：24 kHz / mono / PCM s16le。', file=sys.stderr)
-        system = SpeechSystem(model, tts, debug_timing=args.debug_timing)
+        system = SpeechSystem(model, tts, debug_timing=args.debug_timing, memory_debug=memory)
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         request_index = 0
         while True:
             if audio_inputs is not None:
                 try:
+                    memory.snapshot('asr listening/recognizing; waiting for final text')
                     text = await audio_inputs.__anext__()
                 except StopAsyncIteration:
                     break
@@ -580,6 +633,7 @@ async def main(args):
                 def show(delta):
                     print(delta, end='', flush=True)
                 try:
+                    memory.snapshot(f'request {request_index + 1}: qwen + streaming tts inference')
                     stats = await system.speak(text, on_text=show, on_audio=wav.writeframesraw,
                                                max_new_tokens=args.max_new_tokens, timeout=args.timeout)
                 except Exception:
@@ -598,16 +652,19 @@ async def main(args):
         memory.snapshot('failure before cleanup (failed worker may already have freed memory)')
         raise
     finally:
-        if audio_inputs is not None:
-            await audio_inputs.aclose()
-        if source is not None:
-            await source.aclose()
-        if asr is not None:
-            await asyncio.to_thread(asr.close)
-        await tts.close()
-        if model:
-            await asyncio.to_thread(model.close)
-        memory.snapshot('after model cleanup')
+        try:
+            if audio_inputs is not None:
+                await audio_inputs.aclose()
+            if source is not None:
+                await source.aclose()
+            if asr is not None:
+                await asyncio.to_thread(asr.close)
+            await tts.close()
+            if model:
+                await asyncio.to_thread(model.close)
+            memory.snapshot('after model cleanup')
+        finally:
+            memory.close()
 
 
 if __name__ == '__main__':
@@ -625,11 +682,15 @@ if __name__ == '__main__':
                         help='Print live pipeline timing events and per-chunk arrival times')
     parser.add_argument('--drop-caches-after-qwen', '--drop-caches-after-load', action='store_true',
                         help='Sync/reclaim system-wide file cache after Qwen, each TTS worker and ASR load; requires sudo -v')
+    parser.add_argument('--memory-log', help='Write continuous CUDA/RAM samples to a new log file, not terminal')
+    parser.add_argument('--memory-interval-ms', type=int, default=100, help='Memory sampling interval, default 100ms')
     parser.add_argument('--debug-memory', action='store_true',
                         help='Log global CUDA/RAM memory; load TTS workers sequentially for attribution')
     parser.add_argument('--repeat', type=int, default=1, help='Repeat --text with resident models')
     parser.add_argument('--require-overlap', action='store_true', help='Fail unless PCM arrives before Qwen finishes')
     args = parser.parse_args()
+    if args.memory_interval_ms < 20:
+        parser.error('--memory-interval-ms must be at least 20')
     if args.repeat < 1 or (args.repeat != 1 and args.text is None):
         parser.error('--repeat must be positive and requires --text')
     try:
