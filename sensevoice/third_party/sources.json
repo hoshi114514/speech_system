@@ -1,0 +1,5 @@
+{
+  "kaldi-native-fbank": "/home/liuheng/SenseVoice/FunASR/runtime/onnxruntime/third_party/kaldi-native-fbank",
+  "nlohmann_json": "/home/liuheng/TensorRT-Edge-LLM/3rdParty/nlohmannJson/single_include",
+  "pybind11/include/pybind11": "/home/liuheng/miniconda3/envs/sensevoice/lib/python3.10/site-packages/torch/include/pybind11"
+}
