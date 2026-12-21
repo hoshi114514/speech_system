@@ -121,10 +121,35 @@ public:
     bool genAndSaveSystemPromptKVCache(
         std::string const& prompt, std::string const& loraWeightsName, cudaStream_t stream);
 
+    struct DraftVerificationResult
+    {
+        std::vector<int32_t> acceptedIds, outputIds, ranks, topIds;
+        std::vector<float> logits;
+        std::string acceptedText, outputText;
+        double verificationSeconds{0}, continuationSeconds{0};
+        bool cancelled{false}, paused{false};
+        uint64_t lease{0};
+        int32_t bonusId{0};
+        int32_t reusedInputTokens{0}, computedInputTokens{0}, verifiedPositions{0};
+        int32_t promptTokens{0}, writtenKV{0}, vocabSize{0}, eosId{0};
+    };
+    // Experimental batch-one text-only greedy continuation. Raw logits are diagnostic.
+    DraftVerificationResult verifyDraft(LLMGenerationRequest const& request,
+        std::vector<int32_t> const& candidates, int32_t acceptTopK, cudaStream_t stream,
+        std::vector<int32_t> const& forcedPrefix = {}, bool diagnosticSequential = false,
+        bool streamOutput = false, bool pauseAtBudget = false);
+    DraftVerificationResult prepareCandidate(LLMGenerationRequest const&, std::vector<int32_t> const&,
+        int32_t acceptTopK, cudaStream_t);
+    DraftVerificationResult resumePrepared(DraftVerificationResult const&, int32_t maxTokens,
+        std::shared_ptr<StreamChannel> const&, cudaStream_t);
+    uint64_t activeLease() const { return mActiveLease; }
+    void discardPrepared() { invalidateActiveCache(); }
+
+
     // Native tokenizer formatting; prefill persona in active KV (no snapshot).
     // Return {prefix tokens, additional GPU snapshot bytes (zero)}.
-    void enableActiveCache(bool enabled) { mActiveCacheEnabled = enabled; mActiveTokenIds.clear(); }
-    void invalidateActiveCache() { mActiveTokenIds.clear(); }
+    void enableActiveCache(bool enabled) { mActiveCacheEnabled = enabled; invalidateActiveCache(); }
+    void invalidateActiveCache() { ++mActiveLease; mActiveTokenIds.clear(); }
     int64_t countInputTokens(std::vector<Message> const& messages);
     std::pair<int64_t, int64_t> prewarmSystemMessage(std::string const& persona, cudaStream_t stream);
 
@@ -336,6 +361,7 @@ private:
     bool performBatchEvict(DecodingInferenceContext& context, DecodingStrategy& strategy);
 
     // Stage-specific metrics
+    uint64_t mActiveLease{0};
     bool mActiveCacheEnabled{false};
     std::vector<int32_t> mActiveTokenIds; // IDs actually written into the existing active GPU KV buffer.
     std::string mActiveLoraName;

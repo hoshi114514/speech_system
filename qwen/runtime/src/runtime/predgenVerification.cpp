@@ -1,0 +1,299 @@
+// Experimental bounded linear draft verification, app-owned (no SDK changes).
+#include "runtime/llmInferenceRuntime.h"
+#include "common/checkMacros.h"
+#include <algorithm>
+#include <numeric>
+#include <chrono>
+
+namespace trt_edgellm { namespace rt {
+LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
+    LLMGenerationRequest const& request, std::vector<int32_t> const& candidates,
+    int32_t acceptTopK, cudaStream_t stream, std::vector<int32_t> const& forcedPrefix,
+    bool diagnosticSequential, bool streamOutput, bool pauseAtBudget)
+{
+    check::check(request.requests.size() == 1 && !hasDraftModel() && !mVisionRunner && !mAudioRunner
+        && !mActionRunner && mDeployment.base.numLinearAttnLayers == 0 && !mDeployment.base.useTrtNativeOps
+        && mDeployment.base.maxSupportedLoraRank == 0, "Verification supports vanilla plugin full-attention text only");
+    check::check(request.requests[0].imageBuffers.empty() && request.requests[0].audioBuffers.empty()
+        && !request.requests[0].pastTrajectory.has_value(), "Only text input is supported");
+    for(auto const& message : request.requests[0].messages)
+        for(auto const& content : message.contents)
+            check::check(content.type == "text", "Only text message contents are supported");
+    check::check(!request.requests[0].messages.empty() && request.streamChannels.size() <= 1
+        && !request.onTokenGenerated.has_value() && request.requests[0].stopStrings.empty(),
+        "Verification does not support callbacks or stop strings");
+    auto cancelled = [&]() { return !request.streamChannels.empty() && request.streamChannels[0]
+        && request.streamChannels[0]->isCancelled(); };
+    check::check(!cancelled(), "Verification cancelled before prefill");
+    check::check((!candidates.empty() || pauseAtBudget) && candidates.size() <= 8 && (acceptTopK == 3 || acceptTopK == 5)
+        && request.maxGenerateLength >= static_cast<int32_t>(candidates.size())
+        && request.topK == 1 && request.temperature == 1.0f && request.topP == 1.0f,
+        "Expected 1..8 candidate IDs, accept_top_k 3/5, greedy continuation and sufficient output budget");
+    auto shape = mBaseExecutor->getProfileShape("last_token_ids", 0, nvinfer1::OptProfileSelector::kMAX);
+    check::check(shape.nbDims == 2 && shape.d[1] >= (pauseAtBudget?9:static_cast<int64_t>(candidates.size()+1)),
+        "Engine lacks multi-position verification profile; build a separate verification engine");
+    LLMGenerationRequest::FormattedRequest formatted;
+    mTokenizer->applyChatTemplate(request.requests[0], formatted, request.applyChatTemplate,
+        request.addGenerationPrompt, request.enableThinking);
+    auto prompt = mTokenizer->encode(formatted.formattedCompleteRequest, false);
+    check::check(forcedPrefix.size() <= 8, "Diagnostic forced prefix is bounded to 8 IDs");
+    prompt.insert(prompt.end(), forcedPrefix.begin(), forcedPrefix.end());
+    int32_t const p = prompt.size(), n = candidates.size(), v = mDeployment.base.outputVocabSize;
+    check::check(p > 0 && p+n <= mDeployment.base.maxSupportedInputLength
+        && p + request.maxGenerateLength <= mDeployment.base.maxKVCacheCapacity,
+        "Verification prompt/candidates/output exceed input or KV budget");
+    std::vector<int32_t> mapping(v);
+    std::iota(mapping.begin(), mapping.end(), 0);
+    if (mDeployment.base.reducedVocabSize > 0)
+    {
+        CUDA_CHECK(cudaMemcpyAsync(mapping.data(), mBaseVocabMappingTable.rawPointer(), v*sizeof(int32_t),
+            cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    for (auto id : forcedPrefix)
+        check::check(id != mTokenizer->getEosId() && std::find(mapping.begin(),mapping.end(),id)!=mapping.end(),
+            "Invalid diagnostic forced-prefix token");
+    for (size_t i=0;i<candidates.size();++i)
+    {
+        check::check(std::find(mapping.begin(), mapping.end(), candidates[i]) != mapping.end(),
+            "Candidate ID is outside target output vocabulary");
+        check::check(candidates[i] != mTokenizer->getEosId() || i+1 == candidates.size(),
+            "EOS must be the last candidate");
+    }
+    auto const verificationStart=std::chrono::steady_clock::now();
+    // Reuse only actually-written prompt tokens, never the prior draft tail.
+    // Keep prompt[-1] in the suffix to obtain row0, and at least two suffix
+    // tokens to keep the plugin prefill convention distinct from decode Graph.
+    int32_t reuse=0;
+    if(mActiveCacheEnabled && !diagnosticSequential && forcedPrefix.empty() && mActiveLoraName.empty())
+    {
+        int32_t limit=std::min<int32_t>(mActiveTokenIds.size(),p-1);
+        while(reuse<limit && mActiveTokenIds[reuse]==prompt[reuse]) ++reuse;
+        reuse=std::min(reuse,p+n-2);
+    }
+    ++mActiveLease;
+    mActiveTokenIds.clear(); // Failures cannot publish stale KV metadata.
+    auto& cache = *mSharedResources->cacheManagers[0];
+    check::check(mHostReuseKVCacheLengths.reshape({1}), "reshape");
+    mHostReuseKVCacheLengths.dataPointer<int32_t>()[0] = reuse;
+    cache.resetForNewSequences(mHostReuseKVCacheLengths, stream);
+    // Test-only oracle: actual prompt prefill followed by one-token, teacher-forced
+    // decode-profile executions. Never used by the public verification API.
+    if(diagnosticSequential)
+    {
+        std::vector<float> sequential((n+1)*v);
+        auto runReference = [&](std::vector<int32_t> const& tokens, bool initial, int row) {
+            int length=tokens.size();
+            check::check(mIdsInput.reshape({1,length}),"reshape");
+            check::check(mPipelineIO->inputsEmbeds.reshape({1,length,mDeployment.base.hiddenSize}),"reshape");
+            CUDA_CHECK(cudaMemcpyAsync(mIdsInput.rawPointer(),tokens.data(),length*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+            mEmbeddingPre->embed(mIdsInput,std::nullopt,std::nullopt,*mPipelineIO,stream);
+            mPipelineIO->hostContextLengths.dataPointer<int32_t>()[0]=length;
+            mStepPreparer->prepare(initial?InferencePhase::kPrefill:InferencePhase::kDecode,1,cache,*mPipelineIO,stream);
+            auto referenceDims=initial?mDeployment.base.prefillDims(1,length,true):mDeployment.base.decodeDims(1);
+            check::check(mBaseExecutor->prepare(initial?0:1,referenceDims,mBaseTensorMap,stream)
+                && mBaseExecutor->execute(stream),"Sequential teacher-forcing failed");
+            if(initial) cache.commitSequenceLength(mPipelineIO->contextLengths,stream);
+            else cache.commitSequenceLength(1,stream);
+            CUDA_CHECK(cudaMemcpyAsync(sequential.data()+row*v,mPipelineIO->outputLogits.rawPointer(),v*sizeof(float),cudaMemcpyDeviceToHost,stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+        runReference(prompt,true,0);
+        for(int i=0;i<n;++i) runReference({candidates[i]},false,i+1);
+        // Return only oracle logits; no adoption, continuation or history semantics.
+        DraftVerificationResult oracle;
+        oracle.logits=std::move(sequential); oracle.vocabSize=v; oracle.promptTokens=p;
+        oracle.eosId=mTokenizer->getEosId(); oracle.writtenKV=p+n;
+        return oracle;
+    }
+    std::vector<int32_t> input(prompt.begin()+reuse,prompt.end());
+    input.insert(input.end(), candidates.begin(), candidates.end());
+    int32_t const suffix=p+n-reuse;
+    check::check(mIdsInput.reshape({1,suffix}), "reshape");
+    check::check(mPipelineIO->inputsEmbeds.reshape({1,suffix,mDeployment.base.hiddenSize}), "reshape");
+    CUDA_CHECK(cudaMemcpyAsync(mIdsInput.rawPointer(), input.data(), input.size()*sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    mEmbeddingPre->embed(mIdsInput, std::nullopt, std::nullopt, *mPipelineIO, stream);
+    check::check(mPipelineIO->hostContextLengths.reshape({1}), "reshape");
+    mPipelineIO->hostContextLengths.dataPointer<int32_t>()[0]=suffix;
+    mStepPreparer->prepare(InferencePhase::kPrefill, 1, cache, *mPipelineIO, stream);
+    Tensor selected({1,n+1}, DeviceType::kGPU, nvinfer1::DataType::kINT64, "PredGen::selected");
+    Tensor logits({1,n+1,v}, DeviceType::kGPU, nvinfer1::DataType::kFLOAT, "PredGen::logits");
+    std::vector<int64_t> positions(n+1);
+    // row 0 predicts candidate 0 at prompt[-1]; row n predicts the bonus.
+    std::iota(positions.begin(), positions.end(), p-reuse-1);
+    CUDA_CHECK(cudaMemcpyAsync(selected.rawPointer(), positions.data(), positions.size()*sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+    auto map = mBaseTensorMap;
+    map.set("last_token_ids",selected);
+    map.set("logits",logits);
+    auto dims=mDeployment.base.prefillDims(1,suffix,reuse==0);
+    dims.selectLen=n+1;
+    check::check(mBaseExecutor->prepare(0,dims,map,stream) && mBaseExecutor->execute(stream), "Batched verification prefill failed");
+    DraftVerificationResult result;
+    result.reusedInputTokens=reuse; result.computedInputTokens=suffix; result.verifiedPositions=n;
+    mLastPrefillTokens={reuse,suffix};
+    result.promptTokens=p; result.vocabSize=v; result.eosId=mTokenizer->getEosId();
+    result.logits.resize((n+1)*v);
+    CUDA_CHECK(cudaMemcpyAsync(result.logits.data(),logits.rawPointer(),result.logits.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for(int row=0;row<=n;++row)
+    {
+        auto begin=result.logits.begin()+row*v;
+        auto best=std::max_element(begin,begin+v)-begin;
+        result.topIds.push_back(mapping[best]);
+        if(row<n)
+        {
+            int index=std::find(mapping.begin(),mapping.end(),candidates[row])-mapping.begin();
+            int rank=1;
+            for(int j=0;j<v;++j) if(begin[j]>begin[index] || (begin[j]==begin[index] && j<index)) ++rank;
+            result.ranks.push_back(rank);
+        }
+    }
+    for(int i=0;i<n && result.ranks[i]<=acceptTopK;++i)
+    {
+        result.acceptedIds.push_back(candidates[i]);
+        if(candidates[i]==result.eosId) break;
+    }
+    int accepted=result.acceptedIds.size();
+    // Discard rejected/suffix KV logically: subsequent decode overwrites these slots.
+    // resetForNewSequences installs exact written-prefix start index on device.
+    mHostReuseKVCacheLengths.dataPointer<int32_t>()[0]=p+accepted;
+    cache.resetForNewSequences(mHostReuseKVCacheLengths,stream);
+    result.verificationSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-verificationStart).count();
+    auto const continuationStart=std::chrono::steady_clock::now();
+    DecodingInferenceContext context;
+    context.initialize(1,request.maxGenerateLength,std::nullopt,OptionalInputTensors{},"",stream);
+    context.temperature=1.0f; context.topP=1.0f; context.topK=1;
+    if(streamOutput)
+    {
+        check::check(!diagnosticSequential && !request.streamChannels.empty() && request.streamChannels[0],
+            "Streaming verification requires a stream channel");
+        attachStreamChannel(request.streamChannels[0],0);
+        context.slotStreams[0].channel=request.streamChannels[0];
+    }
+    StreamChannelFinalizer finalizer(context,*mTokenizer);
+    auto emit = [&](bool terminal) {
+        if(pauseAtBudget) return; // A preparation budget is a pause, not a stream LENGTH event.
+        context.finishedStates[0]=terminal?1:0;
+        if(terminal)
+            context.slotStreams[0].terminalReason=cancelled()?FinishReason::kCancelled:
+                (!context.tokenIds[0].empty() && context.tokenIds[0].back()==result.eosId
+                    ?FinishReason::kEndId:FinishReason::kLength);
+        decodePerSlot(context,*mTokenizer);
+        emitChunks(context);
+    };
+    result.outputIds=result.acceptedIds;
+    context.tokenIds[0]=result.outputIds;
+    context.currentGenerateLengths[0]=result.outputIds.size();
+    bool acceptedTerminal=cancelled() || (!result.outputIds.empty() && result.outputIds.back()==result.eosId)
+        || accepted>=request.maxGenerateLength;
+    // One incremental decoder state spans accepted prefix and replacement/AR.
+    // It holds incomplete UTF-8 bytes rather than exposing U+FFFD at the boundary.
+    emit(acceptedTerminal);
+    if (!acceptedTerminal)
+    {
+        result.outputIds.push_back(result.topIds[accepted]);
+        context.tokenIds[0]=result.outputIds;
+        context.currentGenerateLengths[0]=result.outputIds.size();
+        bool terminal=cancelled() || context.tokenIds[0].back()==result.eosId
+            || context.currentGenerateLengths[0]>=request.maxGenerateLength;
+        emit(terminal);
+        auto& strategy=mDecoderRegistry->cachePrimingStrategy();
+        while(!terminal)
+        {
+            if(cancelled()) { emit(true); break; }
+            check::check(strategy.decodeStep(context),"Verification continuation failed");
+            terminal=cancelled() || context.tokenIds[0].back()==result.eosId
+                || context.currentGenerateLengths[0]>=request.maxGenerateLength;
+            emit(terminal);
+        }
+        result.outputIds=context.tokenIds[0];
+    }
+    // Last sampled AR token is not written; accepted-only length exit is fully written.
+    result.writtenKV=p+static_cast<int32_t>(result.outputIds.size())
+        -(result.outputIds.size()>result.acceptedIds.size()?1:0);
+    result.cancelled=cancelled();
+    mHostReuseKVCacheLengths.dataPointer<int32_t>()[0]=result.writtenKV;
+    cache.resetForNewSequences(mHostReuseKVCacheLengths,stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if(mActiveCacheEnabled)
+    {
+        mActiveTokenIds=prompt;
+        mActiveTokenIds.insert(mActiveTokenIds.end(),result.outputIds.begin(),
+            result.outputIds.begin()+(result.writtenKV-p));
+        mActiveLoraName="";
+    }
+    result.paused=pauseAtBudget && !result.cancelled && !result.outputIds.empty()
+        && result.outputIds.back()!=result.eosId;
+    result.lease=mActiveLease;
+    result.bonusId=result.topIds[accepted];
+    result.continuationSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-continuationStart).count();
+    result.acceptedText=mTokenizer->decode(result.acceptedIds,true);
+    result.outputText=mTokenizer->decode(result.outputIds,true);
+    return result;
+}
+LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::prepareCandidate(
+    LLMGenerationRequest const& request,std::vector<int32_t> const& ids,int32_t topK,cudaStream_t stream)
+{
+    check::check(mActiveCacheEnabled,"Prepared state requires active cache enabled");
+    check::check(request.maxGenerateLength>=1 && request.maxGenerateLength<=8,
+        "Preparation budget must be 1..8 total response tokens");
+    return verifyDraft(request,ids,topK,stream,{},false,false,true);
+}
+
+LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::resumePrepared(
+    DraftVerificationResult const& prepared,int32_t maxTokens,
+    std::shared_ptr<StreamChannel> const& channel,cudaStream_t stream)
+{
+    check::check(prepared.lease==mActiveLease && !prepared.cancelled && !prepared.outputIds.empty()
+        && prepared.writtenKV==static_cast<int32_t>(mActiveTokenIds.size()),"Prepared KV lease is stale");
+    check::check(channel && !channel->isCancelled() && maxTokens>=static_cast<int32_t>(prepared.outputIds.size())
+        && prepared.promptTokens+maxTokens<=mDeployment.base.maxKVCacheCapacity,"Resume cancelled or exceeds response/KV budget");
+    ++mActiveLease; // A resume consumes this lease, even if subsequently cancelled.
+    DraftVerificationResult result=prepared;
+    result.paused=false;result.lease=mActiveLease;
+    result.reusedInputTokens=prepared.writtenKV;result.computedInputTokens=0;result.verifiedPositions=0;
+    result.verificationSeconds=0;
+    auto start=std::chrono::steady_clock::now();
+    DecodingInferenceContext context;
+    context.initialize(1,maxTokens,std::nullopt,OptionalInputTensors{},"",stream);
+    context.temperature=1;context.topP=1;context.topK=1;
+    context.tokenIds[0]=prepared.outputIds;context.currentGenerateLengths[0]=prepared.outputIds.size();
+    attachStreamChannel(channel,0);context.slotStreams[0].channel=channel;
+    StreamChannelFinalizer finalizer(context,*mTokenizer);
+    int32_t written=prepared.writtenKV;
+    auto emit=[&]() {
+        bool terminal=channel->isCancelled() || context.tokenIds[0].back()==prepared.eosId
+            || context.currentGenerateLengths[0]>=maxTokens;
+        context.finishedStates[0]=terminal?1:0;
+        if(terminal) context.slotStreams[0].terminalReason=channel->isCancelled()?FinishReason::kCancelled:
+            (context.tokenIds[0].back()==prepared.eosId?FinishReason::kEndId:FinishReason::kLength);
+        decodePerSlot(context,*mTokenizer);emitChunks(context);
+        return terminal;
+    };
+    bool terminal=emit(); // Release prepared UTF8-safe prefix before any AR GPU work.
+    if(!terminal && written==prepared.promptTokens+static_cast<int32_t>(prepared.outputIds.size()))
+    {
+        // All prepared IDs came from accepted/written KV. Saved bonus is the next
+        // distribution's greedy sample, not a token requiring another prefill.
+        context.tokenIds[0].push_back(prepared.bonusId);++context.currentGenerateLengths[0];
+        terminal=emit();
+    }
+    auto& strategy=mDecoderRegistry->cachePrimingStrategy();
+    while(!terminal)
+    {
+        if(channel->isCancelled()) { emit();break; }
+        check::check(strategy.decodeStep(context),"Prepared AR resume failed");
+        ++written;
+        terminal=emit();
+    }
+    result.outputIds=context.tokenIds[0];result.writtenKV=written;
+    result.cancelled=channel->isCancelled();
+    auto prompt=mActiveTokenIds;
+    prompt.resize(prepared.promptTokens);
+    mActiveTokenIds=std::move(prompt);
+    mActiveTokenIds.insert(mActiveTokenIds.end(),result.outputIds.begin(),result.outputIds.begin()+(written-prepared.promptTokens));
+    result.outputText=mTokenizer->decode(result.outputIds,true);
+    result.continuationSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return result;
+}
+}}

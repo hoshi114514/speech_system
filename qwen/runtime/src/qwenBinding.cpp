@@ -131,6 +131,29 @@ public:
         return response;
     }
 
+    LLMInferenceRuntime::DraftVerificationResult verifyDraft(LLMGenerationRequest const& request,
+        std::vector<int32_t> const& ids, int32_t acceptTopK, std::vector<int32_t> const& forcedPrefix,
+        bool diagnosticSequential, bool streamOutput)
+    {
+        try { return mRuntime->verifyDraft(request, ids, acceptTopK, mStream.get(), forcedPrefix, diagnosticSequential, streamOutput); }
+        catch (...) { mRuntime->invalidateActiveCache(); throw; }
+    }
+
+    LLMInferenceRuntime::DraftVerificationResult prepareCandidate(LLMGenerationRequest const& request,
+        std::vector<int32_t> const& ids,int32_t topK)
+    {
+        try { return mRuntime->prepareCandidate(request,ids,topK,mStream.get()); }
+        catch (...) { mRuntime->invalidateActiveCache(); throw; }
+    }
+    LLMInferenceRuntime::DraftVerificationResult resumePrepared(LLMInferenceRuntime::DraftVerificationResult const& state,
+        int32_t budget,std::shared_ptr<StreamChannel> const& channel)
+    {
+        try { return mRuntime->resumePrepared(state,budget,channel,mStream.get()); }
+        catch (...) { mRuntime->invalidateActiveCache(); throw; }
+    }
+    uint64_t activeLease() const { return mRuntime->activeLease(); }
+    void discardPrepared() { mRuntime->discardPrepared(); }
+
     bool captureDecodingCudaGraph()
     {
         return mRuntime->captureDecodingCUDAGraph(mStream.get());
@@ -206,6 +229,27 @@ imageUtils::ImageData loadImageFromBytes(py::bytes const& data)
 PYBIND11_MODULE(_qwen_runtime, m)
 {
     m.doc() = "TensorRT Edge LLM Python Bindings";
+
+    py::class_<LLMInferenceRuntime::DraftVerificationResult>(m, "DraftVerificationResult")
+        .def_readonly("paused", &LLMInferenceRuntime::DraftVerificationResult::paused)
+        .def_readonly("lease", &LLMInferenceRuntime::DraftVerificationResult::lease)
+        .def_readonly("reused_input_tokens", &LLMInferenceRuntime::DraftVerificationResult::reusedInputTokens)
+        .def_readonly("computed_input_tokens", &LLMInferenceRuntime::DraftVerificationResult::computedInputTokens)
+        .def_readonly("verified_positions", &LLMInferenceRuntime::DraftVerificationResult::verifiedPositions)
+        .def_readonly("verification_seconds", &LLMInferenceRuntime::DraftVerificationResult::verificationSeconds)
+        .def_readonly("continuation_seconds", &LLMInferenceRuntime::DraftVerificationResult::continuationSeconds)
+        .def_readonly("cancelled", &LLMInferenceRuntime::DraftVerificationResult::cancelled)
+        .def_readonly("accepted_ids", &LLMInferenceRuntime::DraftVerificationResult::acceptedIds)
+        .def_readonly("output_ids", &LLMInferenceRuntime::DraftVerificationResult::outputIds)
+        .def_readonly("ranks", &LLMInferenceRuntime::DraftVerificationResult::ranks)
+        .def_readonly("top_ids", &LLMInferenceRuntime::DraftVerificationResult::topIds)
+        .def_readonly("logits", &LLMInferenceRuntime::DraftVerificationResult::logits)
+        .def_readonly("accepted_text", &LLMInferenceRuntime::DraftVerificationResult::acceptedText)
+        .def_readonly("output_text", &LLMInferenceRuntime::DraftVerificationResult::outputText)
+        .def_readonly("prompt_tokens", &LLMInferenceRuntime::DraftVerificationResult::promptTokens)
+        .def_readonly("written_kv", &LLMInferenceRuntime::DraftVerificationResult::writtenKV)
+        .def_readonly("vocab_size", &LLMInferenceRuntime::DraftVerificationResult::vocabSize)
+        .def_readonly("eos_id", &LLMInferenceRuntime::DraftVerificationResult::eosId);
 
     // ========================================================================
     // Profiling
@@ -392,6 +436,16 @@ PYBIND11_MODULE(_qwen_runtime, m)
         .def("count_input_tokens", &PyLLMRuntime::countInputTokens, py::arg("messages"))
         .def("prewarm_system_message", &PyLLMRuntime::prewarmSystemMessage, py::arg("persona"),
             py::call_guard<py::gil_scoped_release>())
+        .def("verify_draft", &PyLLMRuntime::verifyDraft, py::arg("request"), py::arg("candidate_ids"),
+            py::arg("accept_top_k") = 3, py::arg("diagnostic_forced_prefix") = std::vector<int32_t>{},
+            py::arg("diagnostic_sequential") = false, py::arg("stream_output") = false,
+            py::call_guard<py::gil_scoped_release>())
+        .def("prepare_candidate", &PyLLMRuntime::prepareCandidate,py::arg("request"),py::arg("ids"),
+            py::arg("accept_top_k")=3,py::call_guard<py::gil_scoped_release>())
+        .def("resume_prepared", &PyLLMRuntime::resumePrepared,py::arg("state"),py::arg("budget"),py::arg("channel"),
+            py::call_guard<py::gil_scoped_release>())
+        .def("active_lease", &PyLLMRuntime::activeLease)
+        .def("discard_prepared", &PyLLMRuntime::discardPrepared)
         .def("get_last_prefill_tokens", &PyLLMRuntime::getLastPrefillTokens)
         .def("has_draft_model", &PyLLMRuntime::hasDraftModel, "Check if speculative decoding draft model is loaded")
         .def("get_prefill_metrics", &PyLLMRuntime::getPrefillMetrics, py::return_value_policy::reference_internal)

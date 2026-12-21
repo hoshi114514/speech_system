@@ -3,6 +3,7 @@
 """Persistent experimental Qwen runtime with bounded conversations and active KV reuse."""
 
 import importlib
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -36,11 +37,69 @@ def _load_binding():
         ) from exc
 
 
+@dataclass(frozen=True)
+class CandidateDraft:
+    """Immutable bounded IDs; never committed to conversation history."""
+    owner: object
+    session: object
+    version: int
+    ids: tuple
+    text: str
+
+
+@dataclass(frozen=True)
+class VerifiedDraft:
+    """Native diagnostics plus bounded updated response IDs for the next ASR stage."""
+    diagnostics: object
+    next_candidate: object
+
+    def __getattr__(self, name):
+        return getattr(self.diagnostics, name)
+
+
+@dataclass(frozen=True)
+class PreparedCandidate:
+    owner: object
+    session: object
+    version: int
+    text: str
+    turns: tuple
+    state: object
+    candidate: CandidateDraft
+
+    @property
+    def paused(self):
+        return self.state.paused
+
+
+class VerificationStream:
+    """Closeable per-call iterator; result becomes available after full exhaustion."""
+    def __init__(self):
+        self.result = None
+        self._iterator = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._iterator)
+
+    def close(self):
+        self._iterator.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
 class Conversation:
     """One model-owned conversation; allocate one per client, never per request ID."""
     def __init__(self, owner):
         self._owner = owner
         self._turns = []
+        self._version = 0
 
 
 class EdgeLLM:
@@ -107,6 +166,7 @@ class EdgeLLM:
             target = self._session(True if session is None else session)
             if target is not None:
                 target._turns.clear()
+                target._version += 1
 
     clear_history = reset
 
@@ -153,6 +213,7 @@ class EdgeLLM:
         self.last_prefill_metrics = {"reused_tokens": reused, "computed_tokens": computed}
         if commit and session is not None and response.finish_reasons[0] == self._binding.FinishReason.END_ID:
             session._turns = turns + [(text, response.output_texts[0])]
+            session._version += 1
 
     def generate(self, text, *, temperature=0.7, top_p=0.9, top_k=50,
                  max_new_tokens=256, history=None):
@@ -163,6 +224,253 @@ class EdgeLLM:
             response = self._runtime.handle_request(request)
             self._complete(response, session, turns, text, True)
             return response.output_texts[0]
+
+    def draft(self, text, *, max_draft_tokens=8, history=None):
+        """Generate at most eight original full-vocabulary IDs, with no history commit."""
+        if type(max_draft_tokens) is not int or not 1 <= max_draft_tokens <= 8:
+            raise ValueError("max_draft_tokens must be in [1, 8]")
+        self._validate(text, 1., 1., 1, max_draft_tokens)
+        with self._lock:
+            request, session, _ = self._prepare(text, history, max_draft_tokens,
+                temperature=1., top_p=1., top_k=1)
+            response = self._runtime.handle_request(request)
+            return CandidateDraft(self, session, session._version if session else 0,
+                tuple(response.output_ids[0]), response.output_texts[0])
+
+    def verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=64,
+                     history=None, cancel_event=None, commit=True):
+        """One causal multi-position prefill under latest text, then greedy AR.
+
+        Top-3/5 prefix acceptance is a heuristic, NOT distribution-preserving
+        speculative sampling. Candidate KV from its old prompt is never reused.
+        No speculative history is stored. Only successful final EOS is committed.
+        """
+        self._validate(text, 1., 1., 1, max_new_tokens)
+        if type(accept_top_k) is not int or accept_top_k not in (3, 5):
+            raise ValueError("accept_top_k must be 3 or 5")
+        if not isinstance(candidate, CandidateDraft) or candidate.owner is not self:
+            raise ValueError("candidate must be a draft created by this model")
+        with self._lock:
+            request, session, turns = self._prepare(text, history, max_new_tokens,
+                temperature=1., top_p=1., top_k=1)
+            if (session is not candidate.session or
+                    (session is not None and session._version != candidate.version)):
+                raise ValueError("candidate belongs to another or changed session")
+            if not 1 <= len(candidate.ids) <= min(8, max_new_tokens):
+                raise ValueError("candidate exceeds draft/output budget")
+            channel = self._binding.StreamChannel.create()
+            request.stream_channels = [channel]
+            done = threading.Event()
+            def watch_cancel():
+                while not done.wait(.01):
+                    if cancel_event.is_set():
+                        channel.cancel()
+                        return
+            watcher = None
+            if cancel_event is not None:
+                if cancel_event.is_set():
+                    raise RuntimeError("Verification cancelled")
+                watcher = threading.Thread(target=watch_cancel, name="qwen-verify-cancel")
+                watcher.start()
+            try:
+                result = self._runtime.verify_draft(request, list(candidate.ids), accept_top_k)
+            finally:
+                done.set()
+                if watcher is not None:
+                    watcher.join()
+            cancelled = result.cancelled or (cancel_event is not None and cancel_event.is_set())
+            if (commit and not cancelled and session is not None and result.output_ids
+                    and result.output_ids[-1] == result.eos_id):
+                session._turns = turns + [(text, result.output_text)]
+                session._version += 1
+            next_candidate = None
+            if not cancelled and result.output_ids:
+                ids = tuple(result.output_ids[:8])
+                next_candidate = CandidateDraft(self, session, session._version if session else 0,
+                    ids, "")  # IDs are authoritative; do not decode/re-encode a partial UTF-8 prefix.
+            return VerifiedDraft(result, next_candidate)
+
+    def prepare_candidate(self, text, candidate=None, *, history=None, max_draft_tokens=8,
+                          accept_top_k=3, cancel_event=None):
+        """Turn-complete edge: compute TOTAL <=8 response IDs then pause, no text/history."""
+        self._validate(text,1.,1.,1,max_draft_tokens)
+        if type(max_draft_tokens) is not int or not 1<=max_draft_tokens<=8:
+            raise ValueError("max_draft_tokens must be 1..8")
+        if type(accept_top_k) is not int or accept_top_k not in (3,5):
+            raise ValueError("accept_top_k must be 3 or 5")
+        if isinstance(candidate,PreparedCandidate):
+            candidate=candidate.candidate
+        with self._lock:
+            request,session,turns=self._prepare(text,history,max_draft_tokens,
+                temperature=1.,top_p=1.,top_k=1)
+            if candidate is not None and (not isinstance(candidate,CandidateDraft) or candidate.owner is not self
+                    or candidate.session is not session or (session and candidate.version!=session._version)):
+                raise ValueError("candidate belongs to changed/foreign session")
+            ids=list(candidate.ids[:max_draft_tokens]) if candidate else []
+            channel=self._binding.StreamChannel.create();request.stream_channels=[channel]
+            done=threading.Event()
+            def watch():
+                while not done.wait(.01):
+                    if cancel_event.is_set():channel.cancel();return
+            watcher=None
+            if cancel_event is not None:
+                if cancel_event.is_set():raise RuntimeError("Preparation cancelled")
+                watcher=threading.Thread(target=watch,name="qwen-prepare-cancel");watcher.start()
+            try:
+                state=self._runtime.prepare_candidate(request,ids,accept_top_k)
+            finally:
+                done.set()
+                if watcher:watcher.join()
+            if state.cancelled or (cancel_event is not None and cancel_event.is_set()):
+                self._runtime.discard_prepared()
+                raise RuntimeError("Preparation cancelled")
+            draft=CandidateDraft(self,session,session._version if session else 0,tuple(state.output_ids),"")
+            return PreparedCandidate(self,session,draft.version,text,tuple(turns),state,draft)
+
+    def prepared_matches(self, prepared, text, *, history=None):
+        """CPU-only exact-input/session/version/lease check; never schedules model work."""
+        with self._lock:
+            session=self._session(history)
+            return (isinstance(prepared,PreparedCandidate) and prepared.owner is self
+                and prepared.session is session and prepared.text==text
+                and (session is None or session._version==prepared.version)
+                and self._runtime is not None and prepared.state.lease==self._runtime.active_lease())
+
+    def discard_prepared(self, prepared):
+        with self._lock:
+            if not isinstance(prepared,PreparedCandidate) or prepared.owner is not self:
+                raise ValueError("foreign prepared state")
+            if self._runtime is not None and prepared.state.lease==self._runtime.active_lease():
+                self._runtime.discard_prepared()
+
+    def resume_prepared(self, prepared, *, max_new_tokens=64, cancel_event=None, commit=True):
+        """Final Turn+VAD release. Same active lease only; no prefill or verification."""
+        handle=VerificationStream()
+        handle._iterator=self._resume_prepared(handle,prepared,max_new_tokens,cancel_event,commit)
+        return handle
+
+    def _resume_prepared(self,handle,prepared,max_new_tokens,cancel_event,commit):
+        if not isinstance(prepared,PreparedCandidate) or prepared.owner is not self:
+            raise ValueError("foreign prepared state")
+        self._validate(prepared.text,1.,1.,1,max_new_tokens)
+        with self._lock:
+            if (self._runtime is None or prepared.state.lease!=self._runtime.active_lease()
+                    or (prepared.session and prepared.session._version!=prepared.version)):
+                raise ValueError("prepared KV lease/session is stale; explicitly prepare again")
+            if max_new_tokens<len(prepared.candidate.ids):raise ValueError("budget smaller than prepared response")
+            channel=self._binding.StreamChannel.create()
+            if cancel_event is not None and cancel_event.is_set():raise RuntimeError("Resume cancelled")
+            results=[];errors=[];done=threading.Event();delivered=False;eos=False
+            def run():
+                try:results.append(self._runtime.resume_prepared(prepared.state,max_new_tokens,channel))
+                except BaseException as exc:errors.append(exc)
+                finally:done.set()
+            worker=threading.Thread(target=run,name="qwen-resume");worker.start()
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():channel.cancel();break
+                    chunk=channel.wait_pop(25)
+                    if chunk is not None:
+                        yield chunk
+                        if chunk.finished:
+                            delivered=True;eos=chunk.reason==self._binding.FinishReason.END_ID;break
+                    elif done.is_set():
+                        if errors:raise errors[0]
+                        raise RuntimeError("Resume ended without terminal chunk")
+            finally:
+                if not delivered:channel.cancel()
+                worker.join()
+                if results:
+                    result=results[0]
+                    successful=delivered and not result.cancelled and not errors and not (
+                        cancel_event is not None and cancel_event.is_set())
+                    session=prepared.session
+                    if successful and eos and commit and session is not None:
+                        session._turns=list(prepared.turns)+[(prepared.text,result.output_text)];session._version+=1
+                    candidate=None
+                    if successful:candidate=CandidateDraft(self,session,session._version if session else 0,
+                        tuple(result.output_ids[:8]),"")
+                    handle.result=VerifiedDraft(result,candidate)
+            if errors:raise errors[0]
+
+    def stream_verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=64,
+                            history=None, cancel_event=None, commit=True):
+        """Stream accepted prefix first, then genuine native AR deltas.
+
+        Use as a context manager or close() on early exit. Only fully consumed
+        delivered EOS commits. The per-call iterator exposes .result after exhaustion.
+        """
+        handle = VerificationStream()
+        handle._iterator = self._stream_verify(handle, text, candidate, accept_top_k,
+            max_new_tokens, history, cancel_event, commit)
+        return handle
+
+    def _stream_verify(self, handle, text, candidate, accept_top_k, max_new_tokens,
+                       history, cancel_event, commit):
+        self._validate(text, 1., 1., 1, max_new_tokens)
+        if type(accept_top_k) is not int or accept_top_k not in (3, 5):
+            raise ValueError("accept_top_k must be 3 or 5")
+        if not isinstance(candidate, CandidateDraft) or candidate.owner is not self:
+            raise ValueError("candidate must be a draft created by this model")
+        with self._lock:
+            request, session, turns = self._prepare(text, history, max_new_tokens,
+                temperature=1., top_p=1., top_k=1)
+            if session is not candidate.session or (session is not None and session._version != candidate.version):
+                raise ValueError("candidate belongs to another or changed session")
+            if not 1 <= len(candidate.ids) <= min(8, max_new_tokens):
+                raise ValueError("candidate exceeds draft/output budget")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Verification cancelled")
+            channel = self._binding.StreamChannel.create()
+            request.stream_channels = [channel]
+            results, errors = [], []
+            done = threading.Event()
+            delivered_eos = False
+            delivered_terminal = False
+            def run():
+                try:
+                    results.append(self._runtime.verify_draft(request,list(candidate.ids),accept_top_k,[],False,True))
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    done.set()
+            worker = threading.Thread(target=run,name="qwen-verify-stream")
+            worker.start()
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        channel.cancel()
+                        break
+                    chunk = channel.wait_pop(25)
+                    if chunk is not None:
+                        yield chunk
+                        if chunk.finished:
+                            delivered_terminal = True
+                            delivered_eos = chunk.reason == self._binding.FinishReason.END_ID
+                            break
+                    elif done.is_set():
+                        if errors:
+                            raise errors[0]
+                        raise RuntimeError("Native verification ended without terminal chunk")
+            finally:
+                if not delivered_terminal:
+                    channel.cancel()  # Wakes a producer blocked on the bounded queue.
+                worker.join()
+                if results:
+                    result = results[0]
+                    adopted = delivered_eos and not errors and not result.cancelled and not (
+                        cancel_event is not None and cancel_event.is_set())
+                    if commit and adopted and session is not None:
+                        session._turns = turns + [(text,result.output_text)]
+                        session._version += 1
+                    next_candidate = None
+                    if (delivered_terminal and not errors and not result.cancelled and
+                            not (cancel_event is not None and cancel_event.is_set())):
+                        next_candidate = CandidateDraft(self,session,session._version if session else 0,
+                            tuple(result.output_ids[:8]),"")
+                    handle.result = VerifiedDraft(result,next_candidate)
+            if errors:
+                raise errors[0]
 
     def stream_generate(self, text, *, temperature=0.7, top_p=0.9, top_k=50,
                         max_new_tokens=256, cancel_event=None, history=None):

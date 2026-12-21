@@ -1449,6 +1449,7 @@ bool LLMInferenceRuntime::setUpForPrefillExecution(DecodingInferenceContext& con
         }
     }
 
+    ++mActiveLease;
     mActiveTokenIds.clear(); // Any subsequent failure leaves no valid active-cache metadata.
     int32_t const maxInputLength
         = *std::max_element(context.effectivePrefillLengths.begin(), context.effectivePrefillLengths.end());

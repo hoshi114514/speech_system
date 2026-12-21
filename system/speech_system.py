@@ -28,7 +28,12 @@ COSY = Path(os.environ.get('COSYVOICE_ROOT', PROJECT / 'cosyvoice')).expanduser(
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     return module
 
 
@@ -365,7 +370,19 @@ class SpeechSystem:
         async with self.lock:
             return await asyncio.wait_for(self._speak(text, on_text, on_audio, max_new_tokens), timeout)
 
-    async def _speak(self, text, on_text, on_audio, max_new_tokens):
+    async def speak_verified(self, key, drafts, *, on_text=None, on_audio=None, timeout=180):
+        """Final authorized native resume deltas go straight to TTS."""
+        async with self.lock:
+            # Barrier follows all already-authorized intermediate work. Missing
+            # candidates fail closed before a TTS session is opened.
+            matches = await asyncio.get_running_loop().run_in_executor(drafts.pool, drafts.require_candidate, key)
+            if not matches:
+                return {'complete': False, 'release_skipped': True, 'reason': 'prepared_mismatch'}
+            return await asyncio.wait_for(self._speak(None, on_text, on_audio, 64,
+                stream_factory=lambda stop: drafts.final_stream(key, stop), executor=drafts.pool), timeout)
+
+    async def _speak(self, text, on_text, on_audio, max_new_tokens,
+                     stream_factory=None, executor=None):
         start = time.perf_counter()
         stats = {'text': '', 'samples': 0, 'chunks': 0}
         def timing(stage, **values):
@@ -398,7 +415,8 @@ class SpeechSystem:
         def produce():
             stream = None
             try:
-                stream = self.model.stream_generate(text, max_new_tokens=max_new_tokens, cancel_event=stop)
+                stream = (stream_factory(stop) if stream_factory is not None else
+                          self.model.stream_generate(text, max_new_tokens=max_new_tokens, cancel_event=stop))
                 for chunk in stream:
                     if chunk.text:
                         stats.setdefault('qwen_first_delta_ms', (time.perf_counter() - start) * 1000)
@@ -423,8 +441,11 @@ class SpeechSystem:
             stats['tts_ready_ms'] = (time.perf_counter() - start) * 1000
             timing('tts_session_ready')
             generation_start = time.perf_counter()
-            worker = threading.Thread(target=produce, name='speech-qwen')
-            worker.start()
+            if executor is not None:
+                worker = executor.submit(produce)
+            else:
+                worker = threading.Thread(target=produce, name='speech-qwen')
+                worker.start()
 
             async def send_text():
                 units = 0
@@ -465,6 +486,20 @@ class SpeechSystem:
                             raise RuntimeError(f'Qwen output incomplete: {reason}; partial audio may already have been delivered')
                         if not units:
                             raise RuntimeError('Qwen returned empty text')
+                        if stream_factory is not None:
+                            # Exhaust verification to obtain its official result /
+                            # history commit before reporting successful text EOS.
+                            while True:
+                                try:
+                                    terminal = chunks.get_nowait()
+                                except queue.Empty:
+                                    await asyncio.sleep(.001)
+                                    continue
+                                if isinstance(terminal, BaseException):
+                                    raise terminal
+                                if terminal is not None:
+                                    raise RuntimeError('Unexpected chunk after verification terminal')
+                                break
                         await self.tts.command('llm', {'op': 'text_end', 'generation': r['g']})
                         return
 
@@ -540,7 +575,10 @@ class SpeechSystem:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if worker:
-                await asyncio.to_thread(worker.join)
+                if executor is not None:
+                    await asyncio.shield(asyncio.wrap_future(worker))
+                else:
+                    await asyncio.to_thread(worker.join)
             await self.tts.end()
 
 
@@ -607,6 +645,27 @@ async def main(args):
         system = SpeechSystem(model, tts, debug_timing=args.debug_timing, memory_debug=memory)
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
+        if args.frontend:
+            from frontend_gate import Drafts, Gate, native_frontend, run_frontend
+            vad, turn = await asyncio.to_thread(native_frontend, args.frontend_models, args.frontend_binding_dir)
+            def frontend_event(event):
+                print('[frontend] ' + json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
+            drafts = Drafts(model, on_event=frontend_event)
+            gate = Gate(vad, turn, asr, drafts, silence_ms=args.frontend_silence_ms,
+                        asr_silence_ms=args.asr_silence_ms, on_event=frontend_event)
+            async def respond(key):
+                path = output / f'response-{time.time_ns()}.wav'
+                with path.open('xb') as handle, wave.open(handle, 'wb') as wav:
+                    wav.setnchannels(1)
+                    wav.setsampwidth(2)
+                    wav.setframerate(24000)
+                    stats = await system.speak_verified(key, drafts, on_text=lambda delta: print(delta, end='', flush=True),
+                                                      on_audio=wav.writeframesraw, timeout=args.timeout)
+                print('\n' + json.dumps({**stats, 'wav': str(path)}, ensure_ascii=False), file=sys.stderr)
+                if args.require_overlap and not stats['audio_before_qwen_finished']:
+                    raise RuntimeError('No PCM arrived before final Qwen verification finished')
+            await run_frontend(source, gate, respond)
+            return
         request_index = 0
         while True:
             if audio_inputs is not None:
@@ -673,6 +732,10 @@ if __name__ == '__main__':
     inputs.add_argument('--text', help='Single text request; omit for interactive mode')
     inputs.add_argument('--asr-wav', help='Stream PCM16 mono 16kHz WAV through native ASR')
     inputs.add_argument('--microphone', action='store_true', help='Capture 16kHz mono microphone via sounddevice')
+    parser.add_argument('--frontend', action='store_true', help='Opt in to Silero + TurnSense gated, text-only speculative Qwen')
+    parser.add_argument('--frontend-models', help='Frontend assets; default FRONTEND_MODEL_DIR or models/frontend')
+    parser.add_argument('--frontend-binding-dir', help='Exact native binding directory; default FRONTEND_BINDING_DIR or fromtend/build')
+    parser.add_argument('--frontend-silence-ms', type=int, default=300)
     parser.add_argument('--input-device', help='sounddevice input device name')
     parser.add_argument('--asr-silence-ms', type=int, default=600)
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
@@ -689,6 +752,10 @@ if __name__ == '__main__':
     parser.add_argument('--repeat', type=int, default=1, help='Repeat --text with resident models')
     parser.add_argument('--require-overlap', action='store_true', help='Fail unless PCM arrives before Qwen finishes')
     args = parser.parse_args()
+    if args.frontend and not (args.asr_wav or args.microphone):
+        parser.error('--frontend requires --asr-wav or --microphone')
+    if args.frontend_silence_ms < 0:
+        parser.error('--frontend-silence-ms must be nonnegative')
     if args.memory_interval_ms < 20:
         parser.error('--memory-interval-ms must be at least 20')
     if args.repeat < 1 or (args.repeat != 1 and args.text is None):

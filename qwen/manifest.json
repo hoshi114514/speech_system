@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 4776,
-      "sha256": "f7122a3f52f25b3198d9d81e2ea0b8c54db2b1f84be73a04b7f3ccf7946f08df"
+      "bytes": 13360,
+      "sha256": "9df15df438b189fe1339e3809c9795b0ef1c31d78115dbd63b44f2530116bc28"
     },
     {
       "path": "build_engine.sh",
@@ -17,14 +17,19 @@
       "sha256": "0581aba2c72da590ecb56b9ef2d4065da636706148ed3484404ce2937ab6250b"
     },
     {
+      "path": "build_predgen_engine.sh",
+      "bytes": 3117,
+      "sha256": "bdf95bb8c1962c5125d896b178ca7191532764d58a1a53c85a48caa8474b6ef4"
+    },
+    {
       "path": "build_runtime.sh",
       "bytes": 143,
       "sha256": "8aafc4f31cda38d7caae4e14caf8a95e18980ec07857314eb1338dbb49ac25d2"
     },
     {
       "path": "edge_llm.py",
-      "bytes": 10741,
-      "sha256": "52329da358af6a23329c2709b79eec3c4054269ac9bd9e63d18427d57313be07"
+      "bytes": 26341,
+      "sha256": "c55664044ad8d72e352a50daa0cd53c81f34ee40a458ee1a3a44cac097512029"
     },
     {
       "path": "env.sh",
@@ -78,8 +83,8 @@
     },
     {
       "path": "runtime/include/runtime/llmInferenceRuntime.h",
-      "bytes": 17918,
-      "sha256": "e7cb034e879083a321aa00321a3d5a6f5db4d99836946c604fb91f97bb6b9e7d"
+      "bytes": 19306,
+      "sha256": "8c68fc6f8dbe9c8c5f8bcaa9eda02d27c51e7853e4cd4a9acad509725a11e298"
     },
     {
       "path": "runtime/include/runtime/llmRuntimeUtils.h",
@@ -98,8 +103,8 @@
     },
     {
       "path": "runtime/src/qwenBinding.cpp",
-      "bytes": 19408,
-      "sha256": "422bcbe6d1d0e55dcb4dc2da44fd844258441a17bfded21db9f271aab9960bf3"
+      "bytes": 23449,
+      "sha256": "2ca521d5ea810e0e0a2ddc0cdb9c329c1e15b6a29c5080242ef3672c094a45de"
     },
     {
       "path": "runtime/src/runtime/decoding/vanillaDecoder.cpp",
@@ -108,13 +113,18 @@
     },
     {
       "path": "runtime/src/runtime/llmInferenceRuntime.cpp",
-      "bytes": 84273,
-      "sha256": "aaaec6ac5754d66bed6937ba08349f7fc371ef1d2a0fb9a2fae791cf0ac35bad"
+      "bytes": 84293,
+      "sha256": "fb02430123186acac78c183f9199cd5fea4fea25a19ab0e943681673de557a84"
     },
     {
       "path": "runtime/src/runtime/llmRuntimeUtils.cpp",
       "bytes": 27369,
       "sha256": "1355e7424ee7532f928b9009244edf7890d39be5bc0593a9745466ddc12d89bb"
+    },
+    {
+      "path": "runtime/src/runtime/predgenVerification.cpp",
+      "bytes": 17993,
+      "sha256": "97d105fd94848d0d27f74abf189fd419b0829fc0edded6310bb59f237ba9d314"
     },
     {
       "path": "runtime/src/runtime/preprocess/embeddingPreprocessor.cpp",
@@ -132,6 +142,16 @@
       "sha256": "33791ac875f71c9e9d5599084b3f566dffb98d5e24c031c5f12882be270113f1"
     },
     {
+      "path": "tools/inspect_engine.cpp",
+      "bytes": 2261,
+      "sha256": "1e3b5e8c6ee249facde2abf3e3430f70690635322cfc98d49f10ab67bf8e945d"
+    },
+    {
+      "path": "tools/prepare_predgen_engine.py",
+      "bytes": 7107,
+      "sha256": "171a4d35a9d0d773dc684b4fcd6de62205b367c297a8134b97329cfc9714cac0"
+    },
+    {
       "path": "tools/test_active_cache.py",
       "bytes": 6136,
       "sha256": "6f08594121b36135fca5a4280e123cfeb7d71e655679450c31b49eaf1d02e7a8"
@@ -140,6 +160,31 @@
       "path": "tools/test_owned_runtime.py",
       "bytes": 4232,
       "sha256": "fa109883c2568ea54f0e65f902d3b81787894160eafe739a0498896e472017f0"
+    },
+    {
+      "path": "tools/test_predgen_native.py",
+      "bytes": 6688,
+      "sha256": "e1bc61ce4f973feae5b78b5dbca0348499e5ba711d510b2e8342ee97b2d24aaf"
+    },
+    {
+      "path": "tools/test_predgen_prefix.py",
+      "bytes": 5814,
+      "sha256": "982738b835333526f0bf3922b73726d0a33d55368b1feb20aeecdf8408e05448"
+    },
+    {
+      "path": "tools/test_predgen_prepare.py",
+      "bytes": 2898,
+      "sha256": "ab2f1fa98dd31e6eb15c18ac7a187d2096f013d4d762e040f73fe57a6ba4f780"
+    },
+    {
+      "path": "tools/test_predgen_prepare_resume.py",
+      "bytes": 7642,
+      "sha256": "bf5ca43f92695876bfa09f0f48e18d905686b72fbe71ec161f3a045a7a64f289"
+    },
+    {
+      "path": "tools/test_predgen_stream.py",
+      "bytes": 5963,
+      "sha256": "cf853b2bdfb4c74c082708b8a60a907592eaf49b76b80e6bffdb37c22d2d2524"
     },
     {
       "path": "tools/verify_package.py",

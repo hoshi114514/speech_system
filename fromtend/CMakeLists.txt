@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.18)
+project(speech_frontend LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(ONNXRUNTIME_ROOT "" CACHE PATH "Target architecture native ORT SDK")
+find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
+find_path(ORT_INCLUDE onnxruntime_cxx_api.h PATHS "${ONNXRUNTIME_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
+find_library(ORT_LIBRARY onnxruntime PATHS "${ONNXRUNTIME_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+set(KNF_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/kaldi-native-fbank")
+set(KNF_DIR "${KNF_SOURCE_DIR}/kaldi-native-fbank/csrc")
+add_library(frontend_fbank STATIC
+  ${KNF_DIR}/feature-fbank.cc ${KNF_DIR}/feature-functions.cc
+  ${KNF_DIR}/feature-window.cc ${KNF_DIR}/fftsg.c
+  ${KNF_DIR}/mel-computations.cc ${KNF_DIR}/online-feature.cc ${KNF_DIR}/rfft.cc)
+target_include_directories(frontend_fbank PUBLIC "${KNF_SOURCE_DIR}")
+Python_add_library(_frontend MODULE WITH_SOABI native.cpp)
+target_include_directories(_frontend PRIVATE "${ORT_INCLUDE}" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pybind11/include")
+target_link_libraries(_frontend PRIVATE "${ORT_LIBRARY}" frontend_fbank)
+set_target_properties(_frontend PROPERTIES INSTALL_RPATH "${ONNXRUNTIME_ROOT}/lib")
+install(TARGETS _frontend LIBRARY DESTINATION .)
+install(FILES frontend.py DESTINATION .)
