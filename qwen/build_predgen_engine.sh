@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build an independent verification engine for the app-owned verify/stream APIs.
+# Build a verification engine in the normal flat model directory.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/env.sh"
@@ -13,18 +13,31 @@ case "$(uname -m):${QWEN_PLATFORM:-auto}" in
         ;;
     *) printf '%s\n' 'Use Jetson, or explicit QWEN_PLATFORM=workstation QWEN_CUDA_ARCH=89.' >&2; exit 1 ;;
 esac
-[[ "$#" -eq 1 ]] || { printf '%s\n' 'Usage: build_predgen_engine.sh NEW_OUTPUT_DIRECTORY'; exit 1; }
-OUT="$1"
-[[ ! -e "$OUT" ]] || { printf '%s\n' 'Refusing existing output directory.' >&2; exit 1; }
-[[ -d "$(dirname -- "$OUT")" ]] || { printf '%s\n' 'Output parent must exist.' >&2; exit 1; }
-[[ "$OUT" = /* ]] || { printf '%s\n' 'Use an absolute output directory.' >&2; exit 1; }
+OVERWRITE=0
+if [[ "${1:-}" == --overwrite ]]; then
+    OVERWRITE=1
+    shift
+fi
+[[ "$#" -eq 0 ]] || { printf '%s\n' 'Usage: build_predgen_engine.sh [--overwrite]'; exit 1; }
+ENGINE_DIR="$EDGELLM_MODEL_DIR"
+SOURCE_DIR="${QWEN_ONNX_DIR:-$EDGELLM_MODEL_DIR}"
+[[ -f "$SOURCE_DIR/model.onnx" ]] || { printf 'Missing %s/model.onnx\n' "$SOURCE_DIR" >&2; exit 1; }
+if [[ -e "$ENGINE_DIR/llm.engine" && "$OVERWRITE" != 1 ]]; then
+    printf 'Refusing to overwrite %s/llm.engine; use --overwrite to back up engine/config only.\n' "$ENGINE_DIR" >&2
+    exit 1
+fi
+if [[ ! -f "$SOURCE_DIR/onnx_config.json" ]]; then
+    "$PYTHON" -I -c 'import json,pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); c=json.loads((p/"config.json").read_text()); assert "builder_config" not in c, "Original onnx_config.json required; runtime config cannot replace exporter config"; shutil.copy2(p/"config.json",p/"onnx_config.json")' "$SOURCE_DIR"
+fi
 PRISTINE="$QWEN_SDK_BUILD_DIR"
 MAIN="$PRISTINE/examples/llm/CMakeFiles/llm_build.dir/llm_build.cpp.o"
 ARCHIVE="$PRISTINE/cpp/libedgellmBuilder.a"
 [[ -f "$MAIN" && -f "$ARCHIVE" ]] || { printf '%s\n' 'Build pristine SDK builder first.' >&2; exit 1; }
-mkdir -- "$OUT"
+mkdir -p -- "$ROOT/build" "$ENGINE_DIR"
+OUT="$(mktemp -d "$ROOT/build/predgen-build.XXXXXX")"
+printf 'Build workspace and logs: %s\n' "$OUT"
 "$PYTHON" -I "$ROOT/tools/prepare_predgen_engine.py" \
-    --source "${QWEN_ONNX_DIR:-$EDGELLM_MODEL_DIR}" --destination "$OUT/onnx" \
+    --source "$SOURCE_DIR" --destination "$OUT/onnx" \
     --sdk-builder-source "$QWEN_SDK_DIR/cpp/builder/llmBuilder.cpp" \
     --builder-output "$OUT/llmBuilder.cpp" --max-candidates "${QWEN_MAX_DRAFT_TOKENS:-8}" \
     > "$OUT/prepare.log"
@@ -36,12 +49,18 @@ mkdir -- "$OUT"
     -I"$QWEN_SDK_DIR/3rdParty/stb" -I"$CUDA_DIR/include" -I"$TRT_PACKAGE_DIR/include" \
     -c "$OUT/llmBuilder.cpp" -o "$OUT/llmBuilder.cpp.o"
 "${CXX:-g++}" "$MAIN" "$OUT/llmBuilder.cpp.o" "$ARCHIVE" \
-    -L"$TRT_PACKAGE_DIR/lib" -Wl,-rpath,"$TRT_PACKAGE_DIR/lib" \
-    "$TRT_PACKAGE_DIR/lib/libnvonnxparser.so" "$TRT_PACKAGE_DIR/lib/libnvinfer.so" \
+    -L"$TRT_PACKAGE_DIR/lib" -L"$TRT_PACKAGE_DIR/lib64" \
+    -L"$TRT_PACKAGE_DIR/lib/$(uname -m)-linux-gnu" \
+    -Wl,-rpath,"$TRT_PACKAGE_DIR/lib/$(uname -m)-linux-gnu" \
+    -lnvonnxparser -lnvinfer \
     "$CUDA_DIR/lib64/libcudart.so" -ldl -o "$OUT/llm_build"
-mkdir -- "$OUT/engine"
-# Existing output links make SDK copyFile skip giant weight copies.
-"$PYTHON" -I -c 'import os,pathlib,sys; src,dst=map(pathlib.Path,sys.argv[1:]); [(os.link(p,dst/p.name)) for p in src.iterdir() if p.is_file() and p.name not in ("model.onnx","config.json","onnx_config.json")]' "$OUT/onnx" "$OUT/engine"
-"$OUT/llm_build" --onnxDir "$OUT/onnx" --engineDir "$OUT/engine" \
+# Staged assets are hardlinks on the same filesystem; the SDK skips
+# equivalent source/destination files rather than duplicating their payloads.
+if [[ -e "$ENGINE_DIR/llm.engine" ]]; then
+    SUFFIX="backup.$(date +%Y%m%dT%H%M%S).$$"
+    mv -- "$ENGINE_DIR/llm.engine" "$ENGINE_DIR/llm.engine.$SUFFIX"
+    [[ ! -f "$ENGINE_DIR/config.json" ]] || cp -p -- "$ENGINE_DIR/config.json" "$ENGINE_DIR/config.json.$SUFFIX"
+fi
+"$OUT/llm_build" --onnxDir "$OUT/onnx" --engineDir "$ENGINE_DIR" \
     --maxBatchSize 1 --maxInputLen 3072 --maxKVCacheCapacity 4096 > "$OUT/build-engine.log" 2>&1
-printf '%s\n' "Built separate engine: $OUT/engine" 'Use the matching app-owned runtime (build_owned_runtime.sh); validate on the deployment GPU.'
+printf 'Built verification engine: %s/llm.engine\nBuild logs: %s\n' "$ENGINE_DIR" "$OUT"
