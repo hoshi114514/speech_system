@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# This file is sourced: do not change the caller's shell error-handling options.
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd -- "$ROOT/.." && pwd)"
 

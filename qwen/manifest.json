@@ -8,8 +8,8 @@
     },
     {
       "path": "build_engine.sh",
-      "bytes": 3818,
-      "sha256": "02e6d5b32ef63e05dd162c1345ba6284b125a4be244032b806cf5a8e681fe72e"
+      "bytes": 4742,
+      "sha256": "3c781e034e959cb57e6c5471ccfdb3a47113004529de62165309f04888b7877a"
     },
     {
       "path": "build_runtime.sh",
@@ -23,8 +23,8 @@
     },
     {
       "path": "env.sh",
-      "bytes": 1390,
-      "sha256": "9b9bf817563c9d3fd34ad18d1252f655bced7efe9ae87cac20345fa0edf5403f"
+      "bytes": 1453,
+      "sha256": "736eff53e31382557975e9df8a9a780aedf47a586fb8016cff28bc1ce57cca78"
     },
     {
       "path": "example_chat.py",

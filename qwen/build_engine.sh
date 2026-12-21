@@ -1,11 +1,28 @@
 #!/usr/bin/env bash
 # Build a verification engine in the normal flat model directory.
-set -euo pipefail
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    printf '%s\n' 'Run with bash, do not source build_engine.sh.' >&2
+    return 2
+fi
+set +e
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+run_step() {
+    local label="$1" log="$2" rc
+    shift 2
+    printf '[build] %s; log: %s\n' "$label" "$log"
+    "$@" >"$log" 2>&1
+    rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        printf 'FAILED: %s (exit %s). Log: %s\n' "$label" "$rc" "$log" >&2
+        tail -n 50 "$log" >&2
+        exit "$rc"
+    fi
+}
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-source "$ROOT/env.sh"
+source "$ROOT/env.sh" || fail "Could not load env.sh"
 case "$(uname -m):${QWEN_PLATFORM:-auto}" in
     aarch64:auto|aarch64:jetson)
-        [[ -r /etc/nv_tegra_release ]] || grep -aq Jetson /proc/device-tree/model
+        [[ -r /etc/nv_tegra_release ]] || grep -aq Jetson /proc/device-tree/model || fail "Jetson detection failed"
         ;;
     x86_64:workstation)
         [[ "${QWEN_CUDA_ARCH:-}" == 89 ]] || { printf '%s\n' 'Set QWEN_CUDA_ARCH=89 explicitly.' >&2; exit 1; }
@@ -27,28 +44,27 @@ if [[ -e "$ENGINE_DIR/llm.engine" && "$OVERWRITE" != 1 ]]; then
     exit 1
 fi
 if [[ ! -f "$SOURCE_DIR/onnx_config.json" ]]; then
-    "$PYTHON" -I -c 'import json,pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); c=json.loads((p/"config.json").read_text()); assert "builder_config" not in c, "Original onnx_config.json required; runtime config cannot replace exporter config"; shutil.copy2(p/"config.json",p/"onnx_config.json")' "$SOURCE_DIR"
+    "$PYTHON" -I -c 'import json,pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); c=json.loads((p/"config.json").read_text()); assert "builder_config" not in c, "Original onnx_config.json required; runtime config cannot replace exporter config"; shutil.copy2(p/"config.json",p/"onnx_config.json")' "$SOURCE_DIR" || fail "Cannot preserve original ONNX config"
 fi
 PRISTINE="$QWEN_SDK_BUILD_DIR"
 MAIN="$PRISTINE/examples/llm/CMakeFiles/llm_build.dir/llm_build.cpp.o"
 ARCHIVE="$PRISTINE/cpp/libedgellmBuilder.a"
 [[ -f "$MAIN" && -f "$ARCHIVE" ]] || { printf '%s\n' 'Build pristine SDK builder first.' >&2; exit 1; }
-mkdir -p -- "$ROOT/build" "$ENGINE_DIR"
-OUT="$(mktemp -d "$ROOT/build/predgen-build.XXXXXX")"
+mkdir -p -- "$ROOT/build" "$ENGINE_DIR" || fail "Cannot create directories"
+OUT="$(mktemp -d "$ROOT/build/predgen-build.XXXXXX")" || fail "Cannot create workspace"
 printf 'Build workspace and logs: %s\n' "$OUT"
-"$PYTHON" -I "$ROOT/tools/prepare_predgen_engine.py" \
+run_step "Prepare verification ONNX" "$OUT/prepare.log" "$PYTHON" -I "$ROOT/tools/prepare_predgen_engine.py" \
     --source "$SOURCE_DIR" --destination "$OUT/onnx" \
     --sdk-builder-source "$QWEN_SDK_DIR/cpp/builder/llmBuilder.cpp" \
-    --builder-output "$OUT/llmBuilder.cpp" --max-candidates "${QWEN_MAX_DRAFT_TOKENS:-8}" \
-    > "$OUT/prepare.log"
+    --builder-output "$OUT/llmBuilder.cpp" --max-candidates "${QWEN_MAX_DRAFT_TOKENS:-8}"
 # Recompile one C++ translation unit only; reuse builder archive and main object.
 # No modifications to SDK source/archive and no kernel rebuild.
-"${CXX:-g++}" -std=c++17 -O3 -DNDEBUG -fPIC -Wno-deprecated-declarations \
+run_step "Compile builder" "$OUT/compile.log" "${CXX:-g++}" -std=c++17 -O3 -DNDEBUG -fPIC -Wno-deprecated-declarations \
     -I"$QWEN_SDK_DIR/cpp/builder" -I"$QWEN_SDK_DIR/cpp" \
     -I"$QWEN_SDK_DIR/examples/multimodal" -I"$QWEN_SDK_DIR/3rdParty/nlohmannJson/include" \
     -I"$QWEN_SDK_DIR/3rdParty/stb" -I"$CUDA_DIR/include" -I"$TRT_PACKAGE_DIR/include" \
     -c "$OUT/llmBuilder.cpp" -o "$OUT/llmBuilder.cpp.o"
-"${CXX:-g++}" "$MAIN" "$OUT/llmBuilder.cpp.o" "$ARCHIVE" \
+run_step "Link builder" "$OUT/link.log" "${CXX:-g++}" "$MAIN" "$OUT/llmBuilder.cpp.o" "$ARCHIVE" \
     -L"$TRT_PACKAGE_DIR/lib" -L"$TRT_PACKAGE_DIR/lib64" \
     -L"$TRT_PACKAGE_DIR/lib/$(uname -m)-linux-gnu" \
     -Wl,-rpath,"$TRT_PACKAGE_DIR/lib/$(uname -m)-linux-gnu" \
@@ -58,9 +74,11 @@ printf 'Build workspace and logs: %s\n' "$OUT"
 # equivalent source/destination files rather than duplicating their payloads.
 if [[ -e "$ENGINE_DIR/llm.engine" ]]; then
     SUFFIX="backup.$(date +%Y%m%dT%H%M%S).$$"
-    mv -- "$ENGINE_DIR/llm.engine" "$ENGINE_DIR/llm.engine.$SUFFIX"
-    [[ ! -f "$ENGINE_DIR/config.json" ]] || cp -p -- "$ENGINE_DIR/config.json" "$ENGINE_DIR/config.json.$SUFFIX"
+    mv -- "$ENGINE_DIR/llm.engine" "$ENGINE_DIR/llm.engine.$SUFFIX" || fail "Cannot back up engine"
+    if [[ -f "$ENGINE_DIR/config.json" ]]; then
+        cp -p -- "$ENGINE_DIR/config.json" "$ENGINE_DIR/config.json.$SUFFIX" || fail "Cannot back up config"
+    fi
 fi
-"$OUT/llm_build" --onnxDir "$OUT/onnx" --engineDir "$ENGINE_DIR" \
-    --maxBatchSize 1 --maxInputLen 3072 --maxKVCacheCapacity 4096 > "$OUT/build-engine.log" 2>&1
+run_step "Build TensorRT engine" "$OUT/build-engine.log" env EDGELLM_PLUGIN_PATH="$QWEN_PLUGIN_PATH" "$OUT/llm_build" --onnxDir "$OUT/onnx" --engineDir "$ENGINE_DIR" \
+    --maxBatchSize 1 --maxInputLen 3072 --maxKVCacheCapacity 4096
 printf 'Built verification engine: %s/llm.engine\nBuild logs: %s\n' "$ENGINE_DIR" "$OUT"
