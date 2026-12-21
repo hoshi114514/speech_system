@@ -1,5 +1,5 @@
 {
   "base_commit": "f9cc74623d95d7acf1addab6026b9d410ba81f52",
-  "instructions": "Use an unpatched compatible Edge-LLM SDK checkout. Set QWEN_SDK_DIR and build_owned_runtime.sh. No historical sdk_dirty.patch is required.",
+  "instructions": "Use an unpatched compatible Edge-LLM SDK checkout. Set QWEN_SDK_DIR and build_runtime.sh. No historical sdk_dirty.patch is required.",
   "validation_scope": "workstation pipeline validation only; not Jetson validation"
 }

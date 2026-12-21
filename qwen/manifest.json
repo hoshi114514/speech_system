@@ -3,33 +3,23 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 13360,
-      "sha256": "9df15df438b189fe1339e3809c9795b0ef1c31d78115dbd63b44f2530116bc28"
+      "bytes": 13307,
+      "sha256": "b9a246f0abc24698ad802507743560b6a8512c07a7ca151e2ee099fe2857ba8f"
     },
     {
       "path": "build_engine.sh",
-      "bytes": 3253,
-      "sha256": "5c53db371e0e6d0f2ee16568bf71599a67417fd4839bfe692741989194cc7ede"
+      "bytes": 3818,
+      "sha256": "02e6d5b32ef63e05dd162c1345ba6284b125a4be244032b806cf5a8e681fe72e"
     },
     {
-      "path": "build_owned_runtime.sh",
+      "path": "build_runtime.sh",
       "bytes": 2479,
       "sha256": "0581aba2c72da590ecb56b9ef2d4065da636706148ed3484404ce2937ab6250b"
     },
     {
-      "path": "build_predgen_engine.sh",
-      "bytes": 3826,
-      "sha256": "1644edc442b35f0143ee339db7c27455e3b4dd743ff49347280ba9a9437d9d1a"
-    },
-    {
-      "path": "build_runtime.sh",
-      "bytes": 143,
-      "sha256": "8aafc4f31cda38d7caae4e14caf8a95e18980ec07857314eb1338dbb49ac25d2"
-    },
-    {
       "path": "edge_llm.py",
-      "bytes": 26341,
-      "sha256": "c55664044ad8d72e352a50daa0cd53c81f34ee40a458ee1a3a44cac097512029"
+      "bytes": 26335,
+      "sha256": "efb1d7c6fc23fd169ba0726724dd5737f1d9f069fc0519abdbf3429688297e9b"
     },
     {
       "path": "env.sh",
@@ -53,8 +43,8 @@
     },
     {
       "path": "provenance/sdk_source.json",
-      "bytes": 309,
-      "sha256": "8992d886f1cc03eebb538369d23bc5dce6d5bc71039e120674191bae33f90978"
+      "bytes": 303,
+      "sha256": "766c6694c74c8010994135b045dd6ff12b2aa2c92bdd188aca82c9f5f7debd8e"
     },
     {
       "path": "requirements-ws.txt",

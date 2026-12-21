@@ -31,7 +31,7 @@ def _load_binding():
     except ImportError as exc:
         raise ImportError(
             "Cannot load the native Qwen runtime. Build on the target with "
-            "./build_owned_runtime.sh using the same PYTHON executable as ./run_chat.sh. "
+            "./build_runtime.sh using the same PYTHON executable as ./run_chat.sh. "
             f"SDK={_SDK}, binding_dir={binding_dir}. Check TensorRT/CUDA "
             f"LD_LIBRARY_PATH and Python ABI. Original error: {exc}"
         ) from exc

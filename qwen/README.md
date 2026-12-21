@@ -35,10 +35,10 @@ final = stream.result
 原 engine 的 `last_token_ids/logits` 只支持一个位置，不能仅靠 Python 实现真正批量验证。新增构建路径不覆盖它：
 
 ```bash
-# 沿用 env.sh / build_owned_runtime.sh 所需的 Python、CUDA、TensorRT 覆盖变量。
+# 沿用 env.sh / build_runtime.sh 所需的 Python、CUDA、TensorRT 覆盖变量。
 # 工作站必须显式 QWEN_PLATFORM=workstation QWEN_CUDA_ARCH=89；Jetson 在本机构建。
-bash qwen/build_predgen_engine.sh /absolute/new/verification-build
-bash qwen/build_owned_runtime.sh
+bash qwen/build_engine.sh --overwrite
+bash qwen/build_runtime.sh
 ```
 
 构建输出 `verification-build/engine`；大型资产硬链接，禁止就地编辑这些共享权重。新 ONNX 只将既有 `GatherND` 选择维改为动态，prefill 支持 1–9 个位置；AR decode 仍为单 token，继续使用 CUDA Graph，mmap embedding 不变。SM89 engine 不能部署 Jetson，Jetson 必须重建 engine 和 owned runtime。
@@ -76,7 +76,7 @@ with EdgeLLM('/absolute/new/verification-build/engine') as model:
 ```bash
 cd /path/to/jetson_qwen_test
 conda activate cosyvoice  # 若使用该环境
-bash qwen/build_owned_runtime.sh
+bash qwen/build_runtime.sh
 bash qwen/build_engine.sh
 ```
 
@@ -115,7 +115,7 @@ python qwen/example_ws_client.py '塔菲，今天有点累。' --url ws://127.0.
 ## 更新后重建
 
 - 仅 Python 代码或 persona 改动：`git pull` 后重启程序。
-- Qwen C++/CUDA runtime 或 Python ABI 改动：重新运行 `qwen/build_owned_runtime.sh`。
+- Qwen C++/CUDA runtime 或 Python ABI 改动：重新运行 `qwen/build_runtime.sh`。
 - ONNX、模型权重或 engine 参数改动：重新运行 `qwen/build_engine.sh --overwrite`。
 
 RTX 4090/x86 验证不代表 Jetson 构建或运行已验证；engine 必须在目标 Jetson 上生成。Qwen 与 CosyVoice 同时运行时，需监控 Jetson 共享内存和 swap。
