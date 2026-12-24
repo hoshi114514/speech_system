@@ -18,6 +18,8 @@ import threading
 import time
 import wave
 
+from playback import audio_sink
+
 BASE = Path(__file__).resolve().parent
 PROJECT = BASE.parent
 QWEN = Path(os.environ.get('QWEN_ROOT', PROJECT / 'qwen')).expanduser().resolve()
@@ -600,6 +602,14 @@ def drop_file_caches():
     print('[cache] File-page cache reclaim completed.', file=sys.stderr, flush=True)
 
 
+@contextlib.asynccontextmanager
+async def reply_audio(path, device):
+    with path.open('xb') as handle, wave.open(handle, 'wb') as wav:
+        wav.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+        async with audio_sink(wav, device) as write_audio:
+            yield write_audio
+
+
 async def main(args):
     module = load_module('speech_edge_llm', QWEN / 'edge_llm.py')
     model = None
@@ -647,7 +657,12 @@ async def main(args):
         output.mkdir(parents=True, exist_ok=True)
         if args.frontend:
             from frontend_gate import Drafts, Gate, native_frontend, run_frontend
+            memory.snapshot('before frontend VAD/TurnSense load')
             vad, turn = await asyncio.to_thread(native_frontend, args.frontend_models, args.frontend_binding_dir)
+            memory.snapshot('after frontend VAD/TurnSense load')
+            if args.drop_caches_after_qwen:
+                await asyncio.to_thread(drop_file_caches)
+                memory.snapshot('after frontend file cache reclaim')
             def frontend_event(event):
                 print('[frontend] ' + json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
             drafts = Drafts(model, on_event=frontend_event)
@@ -655,12 +670,9 @@ async def main(args):
                         asr_silence_ms=args.asr_silence_ms, on_event=frontend_event)
             async def respond(key):
                 path = output / f'response-{time.time_ns()}.wav'
-                with path.open('xb') as handle, wave.open(handle, 'wb') as wav:
-                    wav.setnchannels(1)
-                    wav.setsampwidth(2)
-                    wav.setframerate(24000)
+                async with reply_audio(path, getattr(args, "output_device", None)) as write_audio:
                     stats = await system.speak_verified(key, drafts, on_text=lambda delta: print(delta, end='', flush=True),
-                                                      on_audio=wav.writeframesraw, timeout=args.timeout)
+                                                      on_audio=write_audio, timeout=args.timeout)
                 print('\n' + json.dumps({**stats, 'wav': str(path)}, ensure_ascii=False), file=sys.stderr)
                 if args.require_overlap and not stats['audio_before_qwen_finished']:
                     raise RuntimeError('No PCM arrived before final Qwen verification finished')
@@ -685,15 +697,12 @@ async def main(args):
                 continue
             # Exclusive creation: never overwrite earlier audio.
             path = output / f'response-{time.time_ns()}.wav'
-            with path.open('xb') as handle, wave.open(handle, 'wb') as wav:
-                wav.setnchannels(1)
-                wav.setsampwidth(2)
-                wav.setframerate(24000)
+            async with reply_audio(path, getattr(args, "output_device", None)) as write_audio:
                 def show(delta):
                     print(delta, end='', flush=True)
                 try:
                     memory.snapshot(f'request {request_index + 1}: qwen + streaming tts inference')
-                    stats = await system.speak(text, on_text=show, on_audio=wav.writeframesraw,
+                    stats = await system.speak(text, on_text=show, on_audio=write_audio,
                                                max_new_tokens=args.max_new_tokens, timeout=args.timeout)
                 except Exception:
                     print(f'\n请求失败，可能存在不完整音频：{path}', file=sys.stderr)
@@ -736,6 +745,7 @@ if __name__ == '__main__':
     parser.add_argument('--frontend-models', help='Frontend assets; default FRONTEND_MODEL_DIR or models/frontend')
     parser.add_argument('--frontend-binding-dir', help='Exact native binding directory; default FRONTEND_BINDING_DIR or fromtend/build')
     parser.add_argument('--frontend-silence-ms', type=int, default=300)
+    parser.add_argument('--output-device', help='Play replies on a sounddevice name/index or default; omitted: WAV only')
     parser.add_argument('--input-device', help='sounddevice input device name')
     parser.add_argument('--asr-silence-ms', type=int, default=600)
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
