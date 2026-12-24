@@ -670,7 +670,7 @@ async def main(args):
                         asr_silence_ms=args.asr_silence_ms, on_event=frontend_event)
             async def respond(key):
                 path = output / f'response-{time.time_ns()}.wav'
-                async with reply_audio(path, getattr(args, "output_device", None)) as write_audio:
+                async with reply_audio(path, getattr(args, "output_device", 'default')) as write_audio:
                     stats = await system.speak_verified(key, drafts, on_text=lambda delta: print(delta, end='', flush=True),
                                                       on_audio=write_audio, timeout=args.timeout)
                 print('\n' + json.dumps({**stats, 'wav': str(path)}, ensure_ascii=False), file=sys.stderr)
@@ -697,7 +697,7 @@ async def main(args):
                 continue
             # Exclusive creation: never overwrite earlier audio.
             path = output / f'response-{time.time_ns()}.wav'
-            async with reply_audio(path, getattr(args, "output_device", None)) as write_audio:
+            async with reply_audio(path, getattr(args, "output_device", 'default')) as write_audio:
                 def show(delta):
                     print(delta, end='', flush=True)
                 try:
@@ -745,7 +745,8 @@ if __name__ == '__main__':
     parser.add_argument('--frontend-models', help='Frontend assets; default FRONTEND_MODEL_DIR or models/frontend')
     parser.add_argument('--frontend-binding-dir', help='Exact native binding directory; default FRONTEND_BINDING_DIR or fromtend/build')
     parser.add_argument('--frontend-silence-ms', type=int, default=300)
-    parser.add_argument('--output-device', help='Play replies on a sounddevice name/index or default; omitted: WAV only')
+    parser.add_argument('--output-device', default='default',
+                        help='Playback device name/index (default: system output); use none for WAV only')
     parser.add_argument('--input-device', help='sounddevice input device name')
     parser.add_argument('--asr-silence-ms', type=int, default=600)
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))

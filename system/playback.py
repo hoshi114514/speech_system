@@ -7,19 +7,27 @@ from array import array
 
 @asynccontextmanager
 async def audio_sink(wav, device=None):
-    if device is None:
+    if device in (None, 'none'):
         yield wav.writeframesraw
         return
 
     try:
         import sounddevice as sd
     except ImportError as exc:
+        if device == 'default':
+            print(f'[playback] Default output unavailable; saving WAV only: {exc}', file=sys.stderr)
+            yield wav.writeframesraw
+            return
         raise RuntimeError('Playback requires sounddevice and PortAudio') from exc
 
     target = None if device == 'default' else int(device) if device.isdecimal() else device
     try:
         stream = sd.RawOutputStream(device=target, samplerate=24000, channels=1, dtype='int16')
     except sd.PortAudioError as exc:
+        if device == 'default':
+            print(f'[playback] Default output unavailable; saving WAV only: {exc}', file=sys.stderr)
+            yield wav.writeframesraw
+            return
         raise RuntimeError(f'Cannot open output device {device!r} at 24 kHz mono: {exc}') from exc
 
     # Use one stream per reply, and start it only when the first PCM arrives.
