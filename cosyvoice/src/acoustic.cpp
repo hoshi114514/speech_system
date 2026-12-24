@@ -1,7 +1,7 @@
 #include "common.h"
 #include <chrono>
 struct Streaming {
- static constexpr int FIRST_TOKENS=15, NEXT_TOKENS=25, LOOKAHEAD=3;
+ static constexpr int FIRST_TOKENS=20, NEXT_TOKENS=25, LOOKAHEAD=3;
  fs::path out;Mapped aux,voice;cudaStream_t stream{};Engine encoder,estimator,hift;Buffer mel,originalNoise;
  std::vector<int> prompt,history,pending;std::vector<float> historicalMel;std::vector<float> cacheMel,cacheSource,cacheSpeech;size_t offset=0,samples=0,index=0;std::ofstream joined, timing; bool firstTrace=true,warming=false; J flowSteps; uint64_t generation=0;
  Streaming(const fs::path&o,const NativeConfig& cfg):out(o),aux(cfg.file("aux_bin"),cfg.file("aux_json")),voice(cfg.file("voice_bin"),cfg.file("voice_json")),encoder(cfg.file("flow_encoder")),estimator(cfg.file("flow_estimator")),hift(cfg.file("hift_engine")){
