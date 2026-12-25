@@ -18,6 +18,7 @@ struct Runner::Impl {
  Stream stream;std::map<std::string,DeviceBuffer> buffers;
  DeviceBuffer argmax_ids,argmax_status;std::vector<int> host_ids;
  std::vector<std::string> tokens;
+ uint64_t inference_count=0;
  int blank=0,max_frames=512;std::string lengths_name,logits_name;
  Impl(const std::string& path,const FrontendConfig& f,const std::vector<std::string>& plugins):blank(f.blank_id){
   MemorySnapshot("runner_enter_after_stream_CUDA_init");
@@ -54,6 +55,7 @@ struct Runner::Impl {
 };
 Runner::Runner(const std::string&e,const FrontendConfig&f,const std::vector<std::string>&p):impl_(new Impl(e,f,p)){}
 Runner::~Runner()=default;
+uint64_t Runner::inference_count()const{return impl_->inference_count;}
 int Runner::max_frames()const{return impl_->max_frames;}
 Result Runner::Infer(const Features& f,int language,int textnorm){auto& x=*impl_;Result r;
  Require(language==3 && textnorm==15,"Only Chinese language=3/textnorm=15 is supported");if(f.frames==0)return r;
@@ -72,6 +74,7 @@ Result Runner::Infer(const Features& f,int language,int textnorm){auto& x=*impl_
  int frames=int(dims.d[1]),vocab=int(dims.d[2]);
  x.argmax_ids.Resize(size_t(frames)*sizeof(int));x.argmax_status.Resize(sizeof(int));x.host_ids.resize(frames);
  int32_t length=0;int status=0;
+ ++x.inference_count;
  Require(x.context->enqueueV3(x.stream),"enqueueV3 failed");
  int type=dtype==nvinfer1::DataType::kFLOAT?0:dtype==nvinfer1::DataType::kHALF?1:2;
  CheckCuda(LaunchArgmax(x.buffers[x.logits_name].data,type,frames,vocab,
@@ -107,7 +110,7 @@ StreamingRecognizer::StreamingRecognizer(const std::string& engine,const Fronten
  :frontend_(frontend),runner_(engine,frontend,plugins),event_emit_(std::move(emit)),streaming_(streaming),
  endpoint_(endpoint,[this](Segment segment){Final(std::move(segment));},
    [this](uint64_t start,const std::vector<int16_t>& samples){Partial(start,samples);}) {
- Require(bool(event_emit_) && streaming_.partial,"Event callback requires partial mode");
+ Require(bool(event_emit_) && (streaming_.partial || streaming_.event_driven),"Event callback requires partial or event-driven mode");
  Require(streaming_.partial_interval_ms>0 && streaming_.partial_interval_ms<=28000,
          "Partial interval must be in [1,28000] ms");
  interval_frames_=std::max(1,int(std::ceil(streaming_.partial_interval_ms/
@@ -134,6 +137,40 @@ void StreamingRecognizer::Partial(uint64_t start,const std::vector<int16_t>& sam
  last_partial_frames_=features.frames;
  Event(start,samples.size(),std::move(features),false);
 }
-void StreamingRecognizer::Accept(const int16_t* pcm,size_t count){Require(pcm || count==0,"Null PCM input");endpoint_.Accept(pcm,count);}
-void StreamingRecognizer::Finish(){endpoint_.Finish();}
+void StreamingRecognizer::Accept(const int16_t* pcm,size_t count){
+ Require(pcm || count==0,"Null PCM input");
+ if(!streaming_.event_driven){endpoint_.Accept(pcm,count);return;}
+ Require(!finished_,"StreamingASR has finished");
+ Require(count<=448000-pcm_.size(),"task exceeds 28 seconds; finish or cancel it");
+ if(count)pcm_.insert(pcm_.end(),pcm,pcm+count);
+}
+RecognitionEvent StreamingRecognizer::Snapshot(uint64_t sample_end){
+ Require(streaming_.event_driven,"Snapshot requires event-driven mode");
+ Require(!finished_,"StreamingASR has finished");
+ if(sample_end==UINT64_MAX)sample_end=pcm_.size();
+ Require(sample_end<=pcm_.size(),"sample_end exceeds received PCM");
+ auto found=snapshots_.find(sample_end);
+ if(found!=snapshots_.end())return found->second;
+ RecognitionEvent event;event.end_sample=sample_end;
+ if(sample_end){
+  event.revision=revision_++;
+  std::vector<int16_t> prefix(pcm_.begin(),pcm_.begin()+sample_end);
+  auto features=frontend_.Compute(prefix,true);
+  event.result=runner_.Infer(features,3,15);
+  event.features.frames=features.frames;event.features.bins=features.bins;
+ }
+ snapshots_.emplace(sample_end,event);
+ return event;
+}
+void StreamingRecognizer::Finish(){
+ if(!streaming_.event_driven){endpoint_.Finish();return;}
+ if(finished_)return;
+ auto event=Snapshot();finished_=true;
+ // Empty input closes the task without an event or engine enqueue.
+ if(!pcm_.empty()){event.is_final=true;event.revision=revision_++;event_emit_(event);}
+}
+void StreamingRecognizer::Reset(){
+ endpoint_.Reset();segment_id_=revision_=0;last_partial_frames_=0;
+ pcm_.clear();snapshots_.clear();finished_=false;
+}
 }

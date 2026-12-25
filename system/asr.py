@@ -28,13 +28,24 @@ class NativeASR:
             binding_dir=os.environ.get("SENSEVOICE_BINDING_DIR", root / "build/python"),
             partial=True, silence_ms=silence_ms)
 
-    def accept(self, pcm):
+    def start_task(self, task_id):
+        if not callable(getattr(self.runtime, 'start_task', None)):
+            raise RuntimeError('SenseVoice runtime lacks start_task/reset; update and rebuild its Python binding')
+        self.runtime.start_task(task_id)
+
+    def reset(self, task_id=None):
+        return self.runtime.reset(task_id)
+
+    cancel_task = reset
+
+    def accept(self, pcm, task_id=None):
         if not isinstance(pcm, bytes) or len(pcm) % 2:
             raise ValueError("PCM must be bytes containing whole PCM16LE samples")
-        return self.runtime.accept_pcm16(pcm)
+        return (self.runtime.accept_pcm16(pcm) if task_id is None else
+                self.runtime.accept_pcm16(pcm, task_id=task_id))
 
-    def finish(self):
-        return self.runtime.finish()
+    def finish(self, task_id=None):
+        return self.runtime.finish() if task_id is None else self.runtime.finish(task_id=task_id)
 
     def close(self):
         self.runtime.close()

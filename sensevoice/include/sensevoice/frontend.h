@@ -37,6 +37,8 @@ class Endpoint {
   Endpoint(EndpointConfig config, Emit emit, Progress progress={});
   void Accept(const int16_t* samples, size_t count);
   void Finish();
+  // Discard all audio/endpoint clocks; preserve configuration and callbacks.
+  void Reset();
  private:
   void Frame();
   void FlushSegment();

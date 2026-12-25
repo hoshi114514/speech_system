@@ -176,6 +176,8 @@ class Gate:
         self.segments = {}
         self.text = ''
         self.semantic_key = None
+        self.task_open = False
+        self.task_samples = 0
 
     @property
     def key(self):
@@ -188,8 +190,26 @@ class Gate:
             self.complete = False
         self.on_invalidate()
 
+    async def accept_audio(self, pcm):
+        if not self.task_open:
+            return
+        # Task cap is independent of native endpoint splits and VAD pauses.
+        remaining = 28000 * 16 - self.task_samples
+        pcm = pcm[:remaining * 2]
+        if pcm:
+            self.results(await asyncio.to_thread(self.asr.accept, pcm, task_id=self.uid))
+            self.task_samples += len(pcm) // 2
+        if self.task_samples == 28000 * 16:
+            self.results(await asyncio.to_thread(self.asr.finish, task_id=self.uid))
+            self.task_open = False
+            self.on_event({'event': 'asr_task_limit', 'utterance': self.uid})
+
     def results(self, events):
         for event in events:
+            if str(event.get('task_id', '')) != str(self.uid):
+                self.on_event({'event': 'asr_stale_event', 'utterance': self.uid,
+                               'task_id': event.get('task_id')})
+                continue
             self.segments[event.get('segment', 0)] = (event['text'].strip(), event['is_final'])
         text = ' '.join(t for _, (t, _) in sorted(self.segments.items()) if t)
         if text != self.text:
@@ -229,14 +249,19 @@ class Gate:
         if probability >= .5:
             if not self.active or self.released:
                 self.invalidate()
-                self.uid += 1
+                # Reset before publishing a new uid or accepting its preroll.
+                uid = self.uid + 1
+                await asyncio.to_thread(self.asr.start_task, uid)
+                self.uid = uid
+                self.task_open = True
+                self.task_samples = 0
                 self.drafts.new_turn(self.uid)
                 self.version = 0
                 self.segments = {}
                 self.text = ''
                 self.active, self.released, self.ended = True, False, False
                 self.history = self.history[-self.preroll:]
-                self.results(await asyncio.to_thread(self.asr.accept, self.history))
+                await self.accept_audio(self.history)
                 raw = b''
                 self.next_turn = self.position
             elif self.ended or self.pause is not None:
@@ -253,7 +278,7 @@ class Gate:
             return None
         if not self.ended:
             if raw:
-                self.results(await asyncio.to_thread(self.asr.accept, raw))
+                await self.accept_audio(raw)
             if self.position >= self.next_turn:
                 await self.classify()
                 self.next_turn = self.position + self.interval
@@ -268,6 +293,8 @@ class Gate:
         if self.text and self.complete:
             self.semantic_key = self.key
             self.released = True
+            # Keep its task until next start_task: release_skip can revoke this
+            # authorization and resume the same conversational task.
             self.on_event({'event': 'release', 'utterance': self.uid, 'version': self.version, 'text': self.text})
             return self.key
         return None
@@ -311,10 +338,12 @@ async def run_frontend(source, gate, respond):
                     tasks.add(response)
         # Real EOS flushes ASR only; no fabricated VAD end / classification.
         if frames.carry and gate.active and not gate.ended and not gate.released:
-            gate.results(await asyncio.to_thread(gate.asr.accept, frames.carry))
-        events = await asyncio.to_thread(gate.asr.finish)
-        if gate.active and not gate.released:
-            gate.results(events)
+            await gate.accept_audio(frames.carry)
+        if gate.task_open:
+            events = await asyncio.to_thread(gate.asr.finish, task_id=gate.uid)
+            gate.task_open = False
+            if gate.active and not gate.released:
+                gate.results(events)
         if response is not None:
             result = (await asyncio.gather(response, return_exceptions=True))[0]
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
@@ -323,4 +352,7 @@ async def run_frontend(source, gate, respond):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if gate.task_open:
+            await asyncio.to_thread(gate.asr.reset, task_id=gate.uid)
+            gate.task_open = False
         await gate.drafts.close()

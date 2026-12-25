@@ -1,6 +1,7 @@
 #pragma once
 #include "sensevoice/frontend.h"
 #include <memory>
+#include <map>
 #include <string>
 #include <vector>
 namespace sensevoice {
@@ -11,9 +12,10 @@ class Runner {
  ~Runner();
  Result Infer(const Features& features,int language,int textnorm);
  int max_frames() const;
+ uint64_t inference_count() const;
  private: struct Impl;std::unique_ptr<Impl> impl_;
 };
-struct StreamingConfig { bool partial=false; int partial_interval_ms=240; };
+struct StreamingConfig { bool partial=false; int partial_interval_ms=240; bool event_driven=false; };
 // Every event replaces the complete hypothesis for segment_id, never an append.
 // Raw token ids retain the four query positions for offline compatibility;
 // display text filters their control tags just as the final-only decoder does.
@@ -37,6 +39,14 @@ class StreamingRecognizer {
                      StreamingConfig streaming,EventEmit emit);
  void Accept(const int16_t* pcm,size_t count);
  void Finish();
+ // Event-driven only: full-prefix final-style frontend, without ending input.
+ // sample_end is exclusive; UINT64_MAX selects all currently buffered samples.
+ // Identical prefixes reuse their result even after more PCM has arrived.
+ RecognitionEvent Snapshot(uint64_t sample_end=UINT64_MAX);
+ uint64_t inference_count() const { return runner_.inference_count(); }
+ // Reset stream-local PCM, endpoint and hypothesis state, never Runner/engine.
+ // Frontend and CTC decoding are stateless per inference in this implementation.
+ void Reset();
  private:
  void Final(Segment segment);
  void Partial(uint64_t start,const std::vector<int16_t>& samples);
@@ -45,5 +55,9 @@ class StreamingRecognizer {
  StreamingConfig streaming_;int interval_frames_=4,last_partial_frames_=0;
  uint64_t segment_id_=0,revision_=0;
  Endpoint endpoint_;
+ std::vector<int16_t> pcm_;
+ // Cache only decoded results/shape metadata, not large feature matrices.
+ std::map<uint64_t,RecognitionEvent> snapshots_;
+ bool finished_=false;
 };
 }

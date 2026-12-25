@@ -54,6 +54,10 @@ void Endpoint::Frame() {
           voiced_samples_>=size_t(config_.sample_rate*config_.min_speech_ms/1000))
     progress_(start_,active_);
 }
+void Endpoint::Reset() {
+  frame_.clear(); preroll_.clear(); active_.clear();
+  position_=start_=0; voiced_samples_=silence_samples_=0; finished_=false;
+}
 void Endpoint::Finish(){if(finished_)return; if(!frame_.empty())Frame();FlushSegment();preroll_.clear();finished_=true;}
 namespace {
 uint16_t U16(const unsigned char* p){return uint16_t(p[0])|(uint16_t(p[1])<<8);}
