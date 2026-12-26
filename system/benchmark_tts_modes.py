@@ -1,0 +1,127 @@
+"""Compare warm CosyVoice-only, serial Qwen->TTS, and concurrent Qwen/TTS.
+
+Run via system_test/run.sh so component paths/LD_LIBRARY_PATH are configured.
+This is a real GPU benchmark helper; each mode gets a fresh TTS utterance.
+"""
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+import wave
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+from speech_system import NativeTTS, SpeechSystem, load_module, QWEN, MODEL
+
+
+class FixedTextModel:
+    """Text source adapter so SpeechSystem's real TTS streaming path can be reused."""
+    def __init__(self, text):
+        self.text = text
+
+    def stream_generate(self, _prompt, **kwargs):
+        yield SimpleNamespace(text=self.text, token_ids=(), finished=True,
+                              reason=SimpleNamespace(name='END_ID'))
+
+
+def wav_callback(path):
+    handle = path.open('xb')
+    wav = wave.open(handle, 'wb')
+    wav.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+    return handle, wav
+
+
+async def run_tts_only(tts, text, path, timeout):
+    model = FixedTextModel(text)
+    system = SpeechSystem(model, tts)
+    handle, wav = wav_callback(path)
+    start = time.perf_counter()
+    try:
+        stats = await system.speak(text, on_audio=wav.writeframesraw, timeout=timeout)
+    finally:
+        wav.close()
+        handle.close()
+    return stats, (time.perf_counter() - start) * 1000
+
+
+async def main(args):
+    module = load_module('speech_benchmark_qwen', QWEN / 'edge_llm.py')
+    tts = NativeTTS(timeout=args.timeout)
+    model = None
+    output = Path(args.output_dir).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    rows = []
+    try:
+        model = await asyncio.to_thread(module.EdgeLLM, model_dir=MODEL,
+                                        persona_path=QWEN / 'persona.md', history=False)
+        await tts.start()
+        print('All models loaded and warmed; running modes serially.', file=sys.stderr, flush=True)
+
+        serial_start = time.perf_counter()
+        qwen_start = time.perf_counter()
+        serial_text = await asyncio.to_thread(model.generate, args.prompt,
+                                               max_new_tokens=args.max_new_tokens,
+                                               history=False)
+        qwen_ms = (time.perf_counter() - qwen_start) * 1000
+        # Use the exact same Qwen text for the CosyVoice-only and serial arms.
+        path = output / f'cosyvoice-only-serial-text-{time.time_ns()}.wav'
+        stats, _tts_system_ms = await run_tts_only(tts, serial_text, path, args.timeout)
+        rows.append({'mode': 'cosyvoice_only', 'paired_with': 'qwen_serial_then_tts',
+                     'input_text': serial_text, 'total_ms': stats['total_ms'],
+                     'wav': str(path), **stats})
+        path = output / f'qwen-serial-tts-{time.time_ns()}.wav'
+        stats, _tts_system_ms = await run_tts_only(tts, serial_text, path, args.timeout)
+        serial_total = qwen_ms + stats['total_ms']
+        rows.append({'mode': 'qwen_serial_then_tts', 'prompt': args.prompt,
+                     'text': serial_text, 'qwen_generate_ms': qwen_ms,
+                     'tts_total_ms': stats['total_ms'], 'total_ms': serial_total,
+                     'wav': str(path), **stats})
+
+        path = output / f'qwen-concurrent-tts-{time.time_ns()}.wav'
+        handle, wav = wav_callback(path)
+        concurrent = SpeechSystem(model, tts, debug_timing=args.debug_timing)
+        try:
+            stats = await concurrent.speak(args.prompt, on_text=lambda delta: print(delta, end='', flush=True),
+                                           on_audio=wav.writeframesraw,
+                                           max_new_tokens=args.max_new_tokens, timeout=args.timeout)
+        finally:
+            wav.close()
+            handle.close()
+        # Re-run the exact concurrent output as TTS-only to isolate contention.
+        concurrent_text = stats['text']
+        paired_path = output / f'cosyvoice-only-concurrent-text-{time.time_ns()}.wav'
+        paired_stats, _ = await run_tts_only(tts, concurrent_text, paired_path, args.timeout)
+        rows.append({'mode': 'qwen_concurrent_with_tts', 'prompt': args.prompt,
+                     'wav': str(path), 'paired_cosyvoice_only_ms': paired_stats['total_ms'],
+                     'paired_cosyvoice_only_first_audio_ms': paired_stats.get('first_audio_ms'),
+                     'paired_cosyvoice_only_gap_ms': paired_stats.get('last_audio_ms'), **stats})
+        rows.append({'mode': 'cosyvoice_only_concurrent_text', 'input_text': concurrent_text,
+                     'total_ms': paired_stats['total_ms'], 'wav': str(paired_path), **paired_stats})
+
+        report = {'python': sys.version, 'qwen_root': str(QWEN), 'model_dir': str(MODEL),
+                  'cosyvoice_root': str(tts.root), 'cosyvoice_model_dir': os.environ.get('COSYVOICE_MODEL_DIR'),
+                  'modes': rows}
+        report_path = output / f'benchmark-tts-modes-{time.time_ns()}.json'
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
+        print('\n' + json.dumps({'report': str(report_path), 'modes': rows}, ensure_ascii=False),
+              file=sys.stderr, flush=True)
+    finally:
+        await tts.close()
+        if model is not None:
+            await asyncio.to_thread(model.close)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--prompt', default='你是谁呀？请简单介绍一下自己。')
+    parser.add_argument('--tts-text', default='今天天气很好，我们一起出去散步吧。')
+    parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
+    parser.add_argument('--max-new-tokens', type=int, default=128)
+    parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--debug-timing', action='store_true')
+    args = parser.parse_args()
+    asyncio.run(main(args))
