@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import os
+import tempfile
 from pathlib import Path
 import sys
 import time
@@ -73,7 +74,21 @@ async def main(args):
         if args.drop_caches_after_load:
             await asyncio.to_thread(drop_file_caches)
         await tts.start()
-        print('All models loaded and warmed; running modes serially.', file=sys.stderr, flush=True)
+        print('Models loaded; running warmup requests.', file=sys.stderr, flush=True)
+        with tempfile.TemporaryDirectory(prefix='tts-benchmark-warmup-') as warmup_dir:
+            warmup_path = Path(warmup_dir) / 'cosy.wav'
+            warmup_text = await asyncio.to_thread(model.generate, args.prompt,
+                                                   max_new_tokens=args.max_new_tokens,
+                                                   history=False)
+            await run_tts_only(tts, warmup_text, warmup_path, args.timeout)
+            warmup_path = Path(warmup_dir) / 'concurrent.wav'
+            handle, wav = wav_callback(warmup_path)
+            try:
+                await SpeechSystem(model, tts).speak(args.prompt, on_audio=wav.writeframesraw,
+                                                     max_new_tokens=args.max_new_tokens, timeout=args.timeout)
+            finally:
+                wav.close(); handle.close()
+        print('Warmup complete; running measured modes.', file=sys.stderr, flush=True)
 
         serial_start = time.perf_counter()
         qwen_start = time.perf_counter()
