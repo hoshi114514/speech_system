@@ -90,10 +90,26 @@ async def asr_texts(asr, chunks, debug_timing=False):
 
 
 async def wav_source(path, chunk_samples=1600):
-    # File replay is unpaced; timestamps do not represent microphone latency.
-    for pcm in wav_chunks(path, chunk_samples):
-        yield pcm
-        await asyncio.sleep(0)
+    """Decode any ffmpeg-supported input to the ASR contract before chunking."""
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    process = await asyncio.create_subprocess_exec(
+        'ffmpeg', '-nostdin', '-v', 'error', '-i', str(path),
+        '-f', 's16le', '-acodec', 'pcm_s16le', '-ac', '1', '-ar', '16000',
+        'pipe:1', stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        while pcm := await process.stdout.read(chunk_samples * 2):
+            yield pcm
+        stderr = await process.stderr.read()
+        code = await process.wait()
+        if code:
+            detail = stderr.decode('utf-8', errors='replace').strip()
+            raise RuntimeError(f'ffmpeg could not normalize audio {path} (exit {code}): {detail}')
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
 
 
 async def microphone_source(device=None):

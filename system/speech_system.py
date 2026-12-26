@@ -381,7 +381,7 @@ class SpeechSystem:
             if not matches:
                 return {'complete': False, 'release_skipped': True, 'reason': 'prepared_mismatch'}
             return await asyncio.wait_for(self._speak(None, on_text, on_audio, 64,
-                stream_factory=lambda stop: drafts.final_stream(key, stop), executor=drafts.pool), timeout)
+                stream_factory=lambda stop: drafts.resume(key, stop), executor=drafts.pool), timeout)
 
     async def _speak(self, text, on_text, on_audio, max_new_tokens,
                      stream_factory=None, executor=None):
@@ -667,7 +667,7 @@ async def main(args):
                 print('[frontend] ' + json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
             drafts = Drafts(model, on_event=frontend_event)
             gate = Gate(vad, turn, asr, drafts, silence_ms=args.frontend_silence_ms,
-                        asr_silence_ms=args.asr_silence_ms, on_event=frontend_event)
+                        on_event=frontend_event)
             async def respond(key):
                 path = output / f'response-{time.time_ns()}.wav'
                 async with reply_audio(path, getattr(args, "output_device", 'default')) as write_audio:

@@ -8,7 +8,6 @@ import sysconfig
 import threading
 import sys
 
-
 class PCMFrames:
     def __init__(self): self.carry = b''
     def feed(self, pcm):
