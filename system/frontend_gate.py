@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sysconfig
 import threading
+import sys
 
 
 class PCMFrames:
