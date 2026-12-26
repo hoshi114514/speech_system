@@ -121,6 +121,21 @@ public:
     bool genAndSaveSystemPromptKVCache(
         std::string const& prompt, std::string const& loraWeightsName, cudaStream_t stream);
 
+    // Offline last-position readout. Overwrites the ONE active KV; no generation/sampling.
+    struct ChoiceScores
+    {
+        std::string formattedPrompt;
+        std::vector<int32_t> promptIds, choiceIds, outputIndices;
+        std::vector<float> scores, fullLogits;
+        std::vector<double> outputProbabilities;
+        std::vector<int32_t> outputRanks;
+        double labelMass{0};
+        double synchronizedSeconds{0};
+        int32_t reusedInputTokens{0}, computedInputTokens{0}, rollbackPrefixTokens{0};
+    };
+    ChoiceScores scoreChoices(LLMGenerationRequest const&, std::vector<std::string> const&,
+        bool diagnosticFullLogits, cudaStream_t, LLMGenerationRequest const* rollbackRequest = nullptr);
+
     struct DraftVerificationResult
     {
         std::vector<int32_t> acceptedIds, outputIds, ranks, topIds;

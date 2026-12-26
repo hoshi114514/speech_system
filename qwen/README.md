@@ -69,6 +69,37 @@ with EdgeLLM('/absolute/new/verification-build/engine') as model:
 
 `tools/test_predgen_native.py` 在 SM89 实测单次批量 logits 与真正逐 token teacher-forced decode 的 Top1/ranks 一致，并对新 forced accepted-prefix KV 续写逐 ID 比较，另测 EOS/全接受、session、取消、预算。`tools/test_predgen_prefix.py` 测试返回响应 IDs 的真正三阶段链式更新、ASR 增长/替换/回撤、缓存与无复用 fresh 参考的逐位置 logits/ranks/Top1 和续写 IDs、跨会话及异常/取消恢复。脚本目前以 `build/predgen/engine-sm89` 为验证资产路径。2335-token persona 实测 P2/P3 分别复用2339/2341、计算15/14 token（含8候选），验证阶段约16.4ms；这是少量 SM89 运行的诊断，不能当作真实服务吞吐。结果 `reused_input_tokens + computed_input_tokens == prompt_tokens + verified_positions`；未连接 Turn/VAD/WebSocket，不代表端到端语音延迟改进。
 
+## 临时 append-branch 语气决策（离线实验）
+
+```python
+# 必须先决策，再 prepare；不要在已经准备好后分类并继续使用旧 lease。
+tone = model.decide_tone(latest_asr, history=session)
+prepared = model.prepare_candidate(latest_asr, history=session)
+with model.resume_prepared(prepared, max_new_tokens=64) as stream:
+    for chunk in stream:
+        pass  # 本实验不接 Turn/VAD/WS/TTS
+```
+
+`decide_tone(text, history=session/False, diagnostic_full_logits=False, cancel_event=None)` 保留原 persona/history/current-user，再加**独立 user 消息**，使用 AnyJev `readout.py` 的 `State:\n{text}\n\nQuestion: ...\nOptions:\nA. ...\nB. ...\nC. ...\nAnswer with the letter only.` 原始 choice 排版。语义固定 A=happy、B=calm、C=gentle；问题和三个中文选项见 `edge_llm.py::_tone_requests`。不替换 system、不伪造原问题的 assistant 答复、不增加 assistant prefill。原生 tokenizer 模板支持连续两个 user，原问题文本不是与决策问题拼在同一消息。该分支不是独立 AnyJev 默认 system 实验，人设/历史仍可能影响语义。
+
+原生 `score_choices_branch(branch, base, choices, diagnostic_full_logits=False)` 验证 A/B/C 在实际回答位置恰为单 token，检查 reduced vocab 映射，仅一次最后位置 prefill、不采样。与当前**实际写入** KV 的完整 token metadata 取 LCP，只算后缀；结束按 branch/base 原生模板 token 的精确 LCP 逻辑回滚，无 snapshot/额外完整 KV。正式 prepare 原位覆盖尾部，当前模板仅补2 tokens。分支必定更新 active lease，旧 prepared 不可恢复；回滚只保证输入前缀，不保存旧暂停状态。原 `score_choices` 保留冷 prefill/清空 metadata 行为。
+
+返回 `label/tone`、原始 `raw_logits`、A/B/C 相对 softmax（**非校准概率**）、同一次 logits 的 `full_output_vocab_probabilities` / `label_mass` / `full_output_vocab_ranks`、复用/计算/回滚 token 数、同步 native 和 wrapper wall 时间及 `native` 诊断对象。全词表分母是模型实际 **35749 reduced output vocab**，不是原始151936维模型；分支默认复制这一行到 CPU 计算质量/ranks，不调用第二次 forward。`diagnostic_full_logits=True` 另保留该行。取消仅在同步单 forward 前后检查，不能抢占正在运行的 GPU kernel；前取消不破坏已有 lease，执行中取消/原生异常清空 metadata，不提交历史。分支预算不足拒绝，不暗中改变正式历史裁剪。与后续 prepare 使用相同输出预算时才保证选到相同的历史窗口；当前决策按8-token prepare预算选择历史。
+
+`tools/test_tone_branch.py` 默认用已有 `build/predgen/engine-sm89` 完成 prepare/resume 对比，输出 `build/tone_branch_results.json` 和调用者重定向的日志。实际2335-token persona、真实上一轮回复+当前问题、修改/回撤、旧 lease、取消/异常、冷 oracle、20条语义/格式样例均覆盖。单位置普通 engine 也支持 decide+generate；无需重建 engine，仅重建 owned runtime，沿用 `build_runtime.sh`，未修改共享 SDK/plugin。
+
+2026-12-22 RTX4090/CUDA12.2 实测，7次/组，排除加载，计时为**同步主机 wall，不是 kernel time，也不是语音端到端**：
+
+| 同一 warm 场景 | decide p50/p95 ms | prepare p50/p95 ms | decide+prepare p50/p95 ms |
+| --- | --- | --- | --- |
+| 无决策 | 0 / 0 | 48.65 / 50.53 | 48.70 / 50.70 |
+| 原短分类，覆盖 active KV | 15.12 / 24.03 | 117.23 / 118.94 | 132.40 / 143.29 |
+| append 分支+回滚 | 32.76 / 36.40 | 48.24 / 48.28 | 81.05 / 84.71 |
+
+该场景分支复用2378/计算124，回滚2378；prepare复用2378/计算2；原短分类计算163、之后prepare计算2380。分支额外总耗时中位数约32.34ms，相对短分类恢复路径节省51.35ms；不表示分类本身比短提示更快。resume计算0，三组最终greedy回复逐ID一致，且与普通generate一致。`cudaMemGetInfo` warm前后额外已用GPU内存 **0 bytes**，额外snapshot **0 bytes**；不等于运行时零scratch峰值。没有Jetson延迟/显存结论。
+
+**尚未解决**：FP16不同prefill分块的冷/热logits不bit-exact，此场景全词表最大差0.3046875，A/B/C ranks均为3/1/2、argmax一致；测试明确使用0.5绝对标签logit容差，不宣称数值全等。20条样例标签总质量最小约0.99994、top1均为A/B/C，解决不了语义偏B：明确喜讯仍选B，反讽被裁员选B，引用“我很难过”翻译选C。未做标注准确率评估，不应把高标签质量/softmax当作分类准确度。此处保留原始问题，不用校准、额外权重或第二模型掩盖问题。
+
 ## 首次构建（Jetson Orin）
 
 先把仓库和完整模型目录放到 Jetson；`git pull` 不会下载模型权重。安装好 CUDA、TensorRT、CMake、C++ 编译器及与运行 Python ABI 匹配的 pybind11，并准备外部 SDK checkout（来源和精确 commit 见上级 `provenance.json`）。

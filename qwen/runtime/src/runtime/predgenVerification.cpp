@@ -4,8 +4,136 @@
 #include <algorithm>
 #include <numeric>
 #include <chrono>
+#include <cmath>
 
 namespace trt_edgellm { namespace rt {
+LLMInferenceRuntime::ChoiceScores LLMInferenceRuntime::scoreChoices(
+    LLMGenerationRequest const& request, std::vector<std::string> const& choices,
+    bool diagnosticFullLogits, cudaStream_t stream, LLMGenerationRequest const* rollbackRequest)
+{
+    check::check(request.requests.size()==1 && !hasDraftModel() && !mVisionRunner && !mAudioRunner
+        && !mActionRunner && mDeployment.base.numLinearAttnLayers==0 && !mDeployment.base.useTrtNativeOps
+        && mDeployment.base.maxSupportedLoraRank==0, "Choice scoring supports vanilla plugin text only");
+    check::check(request.streamChannels.empty() && !request.onTokenGenerated.has_value()
+        && request.requests[0].imageBuffers.empty() && request.requests[0].audioBuffers.empty()
+        && !request.requests[0].pastTrajectory.has_value() && request.requests[0].stopStrings.empty(),
+        "Choice scoring accepts text without streams/callbacks/stops");
+    for(auto const& message:request.requests[0].messages)
+        for(auto const& content:message.contents)
+            check::check(content.type=="text", "Choice scoring accepts only text");
+    check::check(!choices.empty() && choices.size()<=16, "Expected 1..16 choices");
+    auto const start=std::chrono::steady_clock::now();
+    ChoiceScores result;
+    LLMGenerationRequest::FormattedRequest formatted;
+    check::check(mTokenizer->applyChatTemplate(request.requests[0],formatted,request.applyChatTemplate,
+        request.addGenerationPrompt,request.enableThinking), "Choice chat template failed");
+    result.formattedPrompt=formatted.formattedCompleteRequest;
+    result.promptIds=mTokenizer->encode(result.formattedPrompt,false);
+    int32_t const p=result.promptIds.size(), v=mDeployment.base.outputVocabSize;
+    check::check(p>=2 && p<=mDeployment.base.maxSupportedInputLength
+        && p<=mDeployment.base.maxKVCacheCapacity,"Choice prompt exceeds input/KV limits");
+    std::vector<int32_t> mapping(v);
+    std::iota(mapping.begin(),mapping.end(),0);
+    if(mDeployment.base.reducedVocabSize>0)
+    {
+        CUDA_CHECK(cudaMemcpyAsync(mapping.data(),mBaseVocabMappingTable.rawPointer(),v*sizeof(int32_t),
+            cudaMemcpyDeviceToHost,stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    for(auto const& choice:choices)
+    {
+        auto appended=mTokenizer->encode(result.formattedPrompt+choice,false);
+        check::check(appended.size()==result.promptIds.size()+1
+            && std::equal(result.promptIds.begin(),result.promptIds.end(),appended.begin()),
+            "Choice must be exactly one token at the actual template answer position");
+        auto id=appended.back();
+        auto index=std::find(mapping.begin(),mapping.end(),id);
+        check::check(index!=mapping.end(),"Choice absent from reduced output vocabulary");
+        result.choiceIds.push_back(id);result.outputIndices.push_back(index-mapping.begin());
+    }
+    int32_t reuse=0, rollback=0;
+    if(rollbackRequest)
+    {
+        check::check(rollbackRequest->requests.size()==1, "Expected one rollback request");
+        LLMGenerationRequest::FormattedRequest base;
+        check::check(mTokenizer->applyChatTemplate(rollbackRequest->requests[0],base,
+            rollbackRequest->applyChatTemplate,rollbackRequest->addGenerationPrompt,rollbackRequest->enableThinking),
+            "Rollback template failed");
+        auto baseIds=mTokenizer->encode(base.formattedCompleteRequest,false);
+        while(rollback<std::min<int32_t>(baseIds.size(),p) && baseIds[rollback]==result.promptIds[rollback]) ++rollback;
+        check::check(rollback>0, "Branch and rollback request have no common prefix");
+        if(mActiveCacheEnabled && mActiveLoraName.empty())
+        {
+            int32_t limit=std::min<int32_t>(mActiveTokenIds.size(),p-2);
+            while(reuse<limit && mActiveTokenIds[reuse]==result.promptIds[reuse]) ++reuse;
+        }
+    }
+    // Raw score_choices remains deliberately cold. A branch reuses actual written
+    // token metadata, but ALWAYS revokes prior prepared state before any KV write.
+    invalidateActiveCache();
+    auto& cache=*mSharedResources->cacheManagers[0];
+    check::check(mHostReuseKVCacheLengths.reshape({1}),"reshape");
+    mHostReuseKVCacheLengths.dataPointer<int32_t>()[0]=reuse;
+    cache.resetForNewSequences(mHostReuseKVCacheLengths,stream);
+    int32_t const suffix=p-reuse;
+    check::check(mIdsInput.reshape({1,suffix}) && mPipelineIO->inputsEmbeds.reshape({1,suffix,mDeployment.base.hiddenSize})
+        && mPipelineIO->hostContextLengths.reshape({1}) && mPipelineIO->outputLogits.reshape({1,v}),"reshape");
+    CUDA_CHECK(cudaMemcpyAsync(mIdsInput.rawPointer(),result.promptIds.data()+reuse,suffix*sizeof(int32_t),cudaMemcpyHostToDevice,stream));
+    mEmbeddingPre->embed(mIdsInput,std::nullopt,std::nullopt,*mPipelineIO,stream);
+    mPipelineIO->hostContextLengths.dataPointer<int32_t>()[0]=suffix;
+    // Existing step preparer selects suffix-1. Ordinary engine selectLen=1 suffices.
+    mStepPreparer->prepare(InferencePhase::kPrefill,1,cache,*mPipelineIO,stream);
+    auto dims=mDeployment.base.prefillDims(1,suffix,reuse==0);
+    check::check(mBaseExecutor->prepare(0,dims,mBaseTensorMap,stream) && mBaseExecutor->execute(stream),
+        "Choice scoring prefill failed"); // Exactly ONE engine execution; never invoke decoder/sampler.
+    result.scores.resize(choices.size());
+    for(size_t i=0;i<choices.size();++i)
+        CUDA_CHECK(cudaMemcpyAsync(&result.scores[i],mPipelineIO->outputLogits.dataPointer<float>()+result.outputIndices[i],
+            sizeof(float),cudaMemcpyDeviceToHost,stream));
+    if(diagnosticFullLogits || rollbackRequest)
+    {
+        result.fullLogits.resize(v);
+        CUDA_CHECK(cudaMemcpyAsync(result.fullLogits.data(),mPipelineIO->outputLogits.rawPointer(),v*sizeof(float),
+            cudaMemcpyDeviceToHost,stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if(rollbackRequest)
+    {
+        double const maximum=*std::max_element(result.fullLogits.begin(),result.fullLogits.end());
+        double denominator=0;
+        for(auto value:result.fullLogits) denominator+=std::exp(double(value)-maximum);
+        for(auto index:result.outputIndices)
+        {
+            double probability=std::exp(double(result.fullLogits[index])-maximum)/denominator;
+            result.outputProbabilities.push_back(probability); result.labelMass+=probability;
+            int32_t rank=1;
+            for(int32_t j=0;j<v;++j)
+                if(result.fullLogits[j]>result.fullLogits[index]
+                    || (result.fullLogits[j]==result.fullLogits[index] && j<index)) ++rank;
+            result.outputRanks.push_back(rank);
+        }
+        if(!diagnosticFullLogits) result.fullLogits.clear();
+    }
+    mLastPrefillTokens={reuse,suffix};
+    result.reusedInputTokens=reuse; result.computedInputTokens=suffix;
+    if(rollbackRequest)
+    {
+        // Every prompt token was written, no sampled token exists. Drop branch KV
+        // logically to the exact base-template LCP; stale suffix slots get overwritten.
+        mHostReuseKVCacheLengths.dataPointer<int32_t>()[0]=rollback;
+        cache.resetForNewSequences(mHostReuseKVCacheLengths,stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if(mActiveCacheEnabled)
+        {
+            mActiveTokenIds.assign(result.promptIds.begin(),result.promptIds.begin()+rollback);
+            mActiveLoraName.clear();
+        }
+        result.rollbackPrefixTokens=rollback;
+    }
+    result.synchronizedSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return result;
+}
+
 LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     LLMGenerationRequest const& request, std::vector<int32_t> const& candidates,
     int32_t acceptTopK, cudaStream_t stream, std::vector<int32_t> const& forcedPrefix,

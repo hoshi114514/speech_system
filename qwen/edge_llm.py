@@ -225,6 +225,112 @@ class EdgeLLM:
             self._complete(response, session, turns, text, True)
             return response.output_texts[0]
 
+    def _choice_branch_requests(self, text, history, question, options):
+        """Temporary user-message decision branch appended to the current context.
+
+        The base chat context (persona/history/current user) stays intact. Labels
+        must be A/B/C and each must resolve to one token at the answer position.
+        """
+        base, session, turns = self._prepare(text, history, 8, temperature=1., top_p=1., top_k=1)
+        content = '\n'.join(['State:', text, '', 'Question: ' + question, 'Options:'] +
+            [label + '. ' + option for label, option in zip('ABC', options)] +
+            ['Answer with the letter only.'])
+        messages = list(base.requests[0].messages) + [self._binding.create_text_message('user', content)]
+        if self._runtime.count_input_tokens(messages) > min(self.max_input_tokens, self.max_context_tokens):
+            raise ValueError('Temporary decision question exceeds input/KV budget; history was not changed')
+        branch = self._binding.create_generation_request([messages], max_generate_length=1,
+            temperature=1., top_p=1., top_k=1)
+        return base, branch
+
+    def _tone_requests(self, text, history):
+        # AnyJev readout.py choice layout, as a NEW user message. Keep the
+        # long-context tone prompt separate from Turn/VAD and answer preparation.
+        return self._choice_branch_requests(
+            text, history,
+            '只根据当前文本选择助手回复语气。应使用哪种语气？',
+            ('happy，开心明快，适合明确喜讯、祝贺、成功',
+             'calm，平静自然，适合普通问答、技术、计算、中性或含糊内容',
+             'gentle，温柔低缓安抚，适合难过、失败、失落、丧失或需要安慰'))
+
+    def decide_tone(self, text, *, history=None, diagnostic_full_logits=False, cancel_event=None):
+        """One raw A/B/C readout on a temporary chat branch, then exact-prefix rollback.
+
+        Run BEFORE prepare_candidate(text). No sampling, history commit, system
+        override, calibration or extra KV snapshot. Prior prepared leases expire.
+        Cancellation is cooperative before/after the synchronous single forward.
+        """
+        self._validate(text, 1., 1., 1, 8)
+        start = time.perf_counter()
+        with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError('Tone decision cancelled')
+            base, branch = self._tone_requests(text, history)
+            native = self._runtime.score_choices_branch(branch, base, list('ABC'), diagnostic_full_logits)
+            if cancel_event is not None and cancel_event.is_set():
+                self._runtime.invalidate_active_cache()
+                raise RuntimeError('Tone decision cancelled')
+            scores = list(native.scores)
+            weights = [math.exp(s-max(scores)) for s in scores]
+            index = max(range(3), key=scores.__getitem__)
+            self.last_prefill_metrics = {'reused_tokens': native.reused_input_tokens,
+                                        'computed_tokens': native.computed_input_tokens}
+            return {'label': 'ABC'[index], 'tone': ('happy', 'calm', 'gentle')[index],
+                'raw_logits': dict(zip('ABC', scores)),
+                'label_mass': native.label_mass,
+                'full_output_vocab_probabilities': dict(zip('ABC', native.output_probabilities)),
+                'full_output_vocab_ranks': dict(zip('ABC', native.output_ranks)),
+                'restricted_option_softmax_not_calibrated': dict(zip('ABC', [w/sum(weights) for w in weights])),
+                'reused_tokens': native.reused_input_tokens, 'computed_tokens': native.computed_input_tokens,
+                'rollback_prefix_tokens': native.rollback_prefix_tokens,
+                'native_synchronized_ms': native.synchronized_seconds*1000,
+                'wall_ms': (time.perf_counter()-start)*1000, 'native': native}
+
+    def _backchannel_requests(self, text, history):
+        return self._choice_branch_requests(
+            text, history,
+            '判断用户当前话语是否只是在附和或确认，而不是在问问题、提请求、讲事情或表达感受。',
+            ('just acknowledgement，用户只是附和、确认或表示听到了，例如嗯、哦、好的、可以、是的，不需要助手作答',
+             'needs response，用户在问问题、提请求、讲事情或表达感受，需要助手回应'))
+
+    def decide_backchannel(self, text, *, history=None, diagnostic_full_logits=False, cancel_event=None):
+        """Binary A/B readout on a temporary appended branch: yes = simple backchannel.
+
+        Turn-complete detection remains the external Turn model's job. This only
+        helps decide whether a complete turn is a simple acknowledgment that
+        should not trigger a full assistant reply. Run BESIDE external turn/VAD,
+        before prepare_candidate(text). Heuristic raw readout, not calibrated;
+        no history commit or KV snapshot; existing prepared lease becomes stale.
+        """
+        self._validate(text, 1., 1., 1, 8)
+        start = time.perf_counter()
+        with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError('Backchannel decision cancelled')
+            base, branch = self._backchannel_requests(text, history)
+            native = self._runtime.score_choices_branch(branch, base, list('AB'), diagnostic_full_logits)
+            if cancel_event is not None and cancel_event.is_set():
+                self._runtime.invalidate_active_cache()
+                raise RuntimeError('Backchannel decision cancelled')
+            scores = list(native.scores)
+            weights = [math.exp(s-max(scores)) for s in scores]
+            index = max(range(2), key=scores.__getitem__)
+            self.last_prefill_metrics = {'reused_tokens': native.reused_input_tokens,
+                                        'computed_tokens': native.computed_input_tokens}
+            return {'label': 'AB'[index],
+                    'is_backchannel': index == 0,
+                    'decision': ('backchannel', 'not_backchannel')[index],
+                    'raw_logits': dict(zip('AB', scores)),
+                    'label_mass': native.label_mass,
+                    'full_output_vocab_probabilities': dict(zip('AB', native.output_probabilities)),
+                    'full_output_vocab_ranks': dict(zip('AB', native.output_ranks)),
+                    'restricted_option_softmax_not_calibrated': dict(zip('AB', [w/sum(weights) for w in weights])),
+                    'reused_tokens': native.reused_input_tokens,
+                    'computed_tokens': native.computed_input_tokens,
+                    'rollback_prefix_tokens': native.rollback_prefix_tokens,
+                    'native_synchronized_ms': native.synchronized_seconds*1000,
+                    'wall_ms': (time.perf_counter()-start)*1000,
+                    'native': native}
+
     def draft(self, text, *, max_draft_tokens=8, history=None):
         """Generate at most eight original full-vocabulary IDs, with no history commit."""
         if type(max_draft_tokens) is not int or not 1 <= max_draft_tokens <= 8:

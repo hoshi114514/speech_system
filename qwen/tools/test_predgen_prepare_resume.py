@@ -6,6 +6,7 @@ from edge_llm import EdgeLLM
 root=Path(__file__).resolve().parents[1];records=[]
 with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
     # Native preparation never emits LENGTH/text_end into a supplied channel.
+    text='请列出一百种动物并逐一介绍。'
     req=m._prepare(text,False,8,temperature=1.,top_p=1.,top_k=1)[0]
     channel=m._binding.StreamChannel.create();req.stream_channels=[channel]
     silent=m._runtime.prepare_candidate(req,[],3)

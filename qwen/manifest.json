@@ -3,8 +3,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 13307,
-      "sha256": "b9a246f0abc24698ad802507743560b6a8512c07a7ca151e2ee099fe2857ba8f"
+      "bytes": 18018,
+      "sha256": "2028ab90c24e4d6b5448ecc07518794b739e68bba5f15852b1c6d13d1e27a7f8"
     },
     {
       "path": "build_engine.sh",
@@ -18,8 +18,8 @@
     },
     {
       "path": "edge_llm.py",
-      "bytes": 26335,
-      "sha256": "efb1d7c6fc23fd169ba0726724dd5737f1d9f069fc0519abdbf3429688297e9b"
+      "bytes": 33358,
+      "sha256": "0d637d2f012990e972937fee9c926025db9ad5e0f2b5495c65ccb039208fe562"
     },
     {
       "path": "env.sh",
@@ -73,8 +73,8 @@
     },
     {
       "path": "runtime/include/runtime/llmInferenceRuntime.h",
-      "bytes": 19306,
-      "sha256": "8c68fc6f8dbe9c8c5f8bcaa9eda02d27c51e7853e4cd4a9acad509725a11e298"
+      "bytes": 20029,
+      "sha256": "5f5a8fe94d01315093d9a430854cf08c6a2e32e5e5d84fa517dc88fc9d24d4d6"
     },
     {
       "path": "runtime/include/runtime/llmRuntimeUtils.h",
@@ -93,8 +93,8 @@
     },
     {
       "path": "runtime/src/qwenBinding.cpp",
-      "bytes": 23449,
-      "sha256": "2ca521d5ea810e0e0a2ddc0cdb9c329c1e15b6a29c5080242ef3672c094a45de"
+      "bytes": 26068,
+      "sha256": "76dcc5480d98e14b07fad01bb7ae559eb2e717ccf5d30136e2ab24c8381bc21c"
     },
     {
       "path": "runtime/src/runtime/decoding/vanillaDecoder.cpp",
@@ -113,8 +113,8 @@
     },
     {
       "path": "runtime/src/runtime/predgenVerification.cpp",
-      "bytes": 17993,
-      "sha256": "97d105fd94848d0d27f74abf189fd419b0829fc0edded6310bb59f237ba9d314"
+      "bytes": 25625,
+      "sha256": "ed32c379d45527d0fbdf8475b864f2d337a6f2e832feb5ca9608494c01035853"
     },
     {
       "path": "runtime/src/runtime/preprocess/embeddingPreprocessor.cpp",
@@ -142,9 +142,29 @@
       "sha256": "171a4d35a9d0d773dc684b4fcd6de62205b367c297a8134b97329cfc9714cac0"
     },
     {
+      "path": "tools/reproduce_intro_token.py",
+      "bytes": 2217,
+      "sha256": "1a98388ba855914ce2776c48a1dfd3aa79f57f43051c9e07d046e834d37bb5b5"
+    },
+    {
+      "path": "tools/reproduce_truncated_reply.py",
+      "bytes": 3162,
+      "sha256": "6a171fc8f9aecd133d8592904c0f1a313e1caf967df8f7cbd9b4bee305a1dae2"
+    },
+    {
       "path": "tools/test_active_cache.py",
       "bytes": 6136,
       "sha256": "6f08594121b36135fca5a4280e123cfeb7d71e655679450c31b49eaf1d02e7a8"
+    },
+    {
+      "path": "tools/test_backchannel.py",
+      "bytes": 4639,
+      "sha256": "9b27eaebb279533fdfacccee08decfc1085358fff2d9b9ce2326c81f09c28660"
+    },
+    {
+      "path": "tools/test_exact_intro.py",
+      "bytes": 2217,
+      "sha256": "aec91c4c3795d65fcc113ff8c7e0a6f91ba9fb90dae825e4c03e09a97cfb3a91"
     },
     {
       "path": "tools/test_owned_runtime.py",
@@ -168,13 +188,43 @@
     },
     {
       "path": "tools/test_predgen_prepare_resume.py",
-      "bytes": 7642,
-      "sha256": "bf5ca43f92695876bfa09f0f48e18d905686b72fbe71ec161f3a045a7a64f289"
+      "bytes": 7696,
+      "sha256": "b78f01d910bb7f5625c5d66cd56345ea74cee22d5ff8a79909f92376614c73c3"
     },
     {
       "path": "tools/test_predgen_stream.py",
       "bytes": 5963,
       "sha256": "cf853b2bdfb4c74c082708b8a60a907592eaf49b76b80e6bffdb37c22d2d2524"
+    },
+    {
+      "path": "tools/test_tone_branch.py",
+      "bytes": 10787,
+      "sha256": "537eef99556be3056f147c81a986cecf59a478a40f677fad23a03567ebaa0e62"
+    },
+    {
+      "path": "tools/test_tone_choices.py",
+      "bytes": 13528,
+      "sha256": "a62728c0d381e93e77c5c83ffb6f18eb2d14b20ab2309c5bf61b728ab4ab6bb1"
+    },
+    {
+      "path": "tools/test_tone_format_mass.py",
+      "bytes": 5469,
+      "sha256": "729122779ca59cfff410e81eeb900735a00ae3d6e6d93cca374b785b3d997127"
+    },
+    {
+      "path": "tools/test_tone_question_only.py",
+      "bytes": 2424,
+      "sha256": "d92d44dd8c85f8abd925b04311c2dcd3cbeb6d2ed28f3f69d3cc59824841e853"
+    },
+    {
+      "path": "tools/test_tone_simple.py",
+      "bytes": 2183,
+      "sha256": "7f578291036480f4420ee5d4bd5f9e5024f41459335d53762a2f7173c3765217"
+    },
+    {
+      "path": "tools/test_turn_decision.py",
+      "bytes": 4638,
+      "sha256": "99d2a904ec1e691338752c1f3b946950f7755c5f34e57598a3bc76d7182fa2cf"
     },
     {
       "path": "tools/verify_package.py",

@@ -131,6 +131,20 @@ public:
         return response;
     }
 
+    LLMInferenceRuntime::ChoiceScores scoreChoices(LLMGenerationRequest const& request,
+        std::vector<std::string> const& choices, bool diagnosticFullLogits)
+    {
+        try { return mRuntime->scoreChoices(request,choices,diagnosticFullLogits,mStream.get()); }
+        catch (...) { mRuntime->invalidateActiveCache(); throw; }
+    }
+
+    LLMInferenceRuntime::ChoiceScores scoreChoicesBranch(LLMGenerationRequest const& request,
+        LLMGenerationRequest const& base, std::vector<std::string> const& choices, bool diagnosticFullLogits)
+    {
+        try { return mRuntime->scoreChoices(request,choices,diagnosticFullLogits,mStream.get(),&base); }
+        catch (...) { mRuntime->invalidateActiveCache(); throw; }
+    }
+
     LLMInferenceRuntime::DraftVerificationResult verifyDraft(LLMGenerationRequest const& request,
         std::vector<int32_t> const& ids, int32_t acceptTopK, std::vector<int32_t> const& forcedPrefix,
         bool diagnosticSequential, bool streamOutput)
@@ -229,6 +243,21 @@ imageUtils::ImageData loadImageFromBytes(py::bytes const& data)
 PYBIND11_MODULE(_qwen_runtime, m)
 {
     m.doc() = "TensorRT Edge LLM Python Bindings";
+
+    py::class_<LLMInferenceRuntime::ChoiceScores>(m, "ChoiceScores")
+        .def_readonly("formatted_prompt", &LLMInferenceRuntime::ChoiceScores::formattedPrompt)
+        .def_readonly("prompt_ids", &LLMInferenceRuntime::ChoiceScores::promptIds)
+        .def_readonly("choice_ids", &LLMInferenceRuntime::ChoiceScores::choiceIds)
+        .def_readonly("output_indices", &LLMInferenceRuntime::ChoiceScores::outputIndices)
+        .def_readonly("scores", &LLMInferenceRuntime::ChoiceScores::scores)
+        .def_readonly("full_logits", &LLMInferenceRuntime::ChoiceScores::fullLogits)
+        .def_readonly("label_mass", &LLMInferenceRuntime::ChoiceScores::labelMass)
+        .def_readonly("output_probabilities", &LLMInferenceRuntime::ChoiceScores::outputProbabilities)
+        .def_readonly("output_ranks", &LLMInferenceRuntime::ChoiceScores::outputRanks)
+        .def_readonly("reused_input_tokens", &LLMInferenceRuntime::ChoiceScores::reusedInputTokens)
+        .def_readonly("computed_input_tokens", &LLMInferenceRuntime::ChoiceScores::computedInputTokens)
+        .def_readonly("rollback_prefix_tokens", &LLMInferenceRuntime::ChoiceScores::rollbackPrefixTokens)
+        .def_readonly("synchronized_seconds", &LLMInferenceRuntime::ChoiceScores::synchronizedSeconds);
 
     py::class_<LLMInferenceRuntime::DraftVerificationResult>(m, "DraftVerificationResult")
         .def_readonly("paused", &LLMInferenceRuntime::DraftVerificationResult::paused)
@@ -432,6 +461,12 @@ PYBIND11_MODULE(_qwen_runtime, m)
         .def("save_system_prompt_kv_cache", &PyLLMRuntime::saveSystemPromptKVCache, py::arg("prompt"),
             py::arg("lora_weights_name") = "", "Pre-generate and cache system prompt KV cache")
         .def("enable_active_cache", &PyLLMRuntime::enableActiveCache, py::arg("enabled"))
+        .def("score_choices", &PyLLMRuntime::scoreChoices, py::arg("request"), py::arg("choices"),
+            py::arg("diagnostic_full_logits") = false, py::call_guard<py::gil_scoped_release>(),
+            "Experimental last-position raw scores; one prefill, no sampling; invalidates active/prepared KV")
+        .def("score_choices_branch", &PyLLMRuntime::scoreChoicesBranch, py::arg("request"), py::arg("base_request"),
+            py::arg("choices"), py::arg("diagnostic_full_logits") = false,
+            py::call_guard<py::gil_scoped_release>(), "Temporary readout with exact-prefix reuse and logical rollback")
         .def("invalidate_active_cache", &PyLLMRuntime::invalidateActiveCache)
         .def("count_input_tokens", &PyLLMRuntime::countInputTokens, py::arg("messages"))
         .def("prewarm_system_message", &PyLLMRuntime::prewarmSystemMessage, py::arg("persona"),
