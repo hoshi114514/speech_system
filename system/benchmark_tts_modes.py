@@ -48,9 +48,21 @@ async def run_tts_only(tts, text, path, timeout):
     return stats, (time.perf_counter() - start) * 1000
 
 
+def drop_file_caches():
+    os.sync()
+    if os.geteuid() == 0:
+        Path('/proc/sys/vm/drop_caches').write_text('1\n')
+    else:
+        import subprocess
+        result = subprocess.run(['sudo', '-n', 'tee', '/proc/sys/vm/drop_caches'],
+                                input='1\n', text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise RuntimeError('Cannot drop file caches; run sudo -v before benchmark: ' + result.stderr.strip())
+
+
 async def main(args):
     module = load_module('speech_benchmark_qwen', QWEN / 'edge_llm.py')
-    tts = NativeTTS(timeout=args.timeout)
+    tts = NativeTTS(timeout=args.timeout, reclaim_caches=args.drop_caches_after_load)
     model = None
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -58,6 +70,8 @@ async def main(args):
     try:
         model = await asyncio.to_thread(module.EdgeLLM, model_dir=MODEL,
                                         persona_path=QWEN / 'persona.md', history=False)
+        if args.drop_caches_after_load:
+            await asyncio.to_thread(drop_file_caches)
         await tts.start()
         print('All models loaded and warmed; running modes serially.', file=sys.stderr, flush=True)
 
@@ -122,6 +136,8 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=128)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--drop-caches-after-load', action='store_true',
+                        help='Drop file cache after Qwen and each CosyVoice worker becomes ready; requires sudo -v')
     parser.add_argument('--debug-timing', action='store_true')
     args = parser.parse_args()
     asyncio.run(main(args))
