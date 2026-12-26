@@ -26,7 +26,7 @@ class NativeASR:
             frontend=frontend or os.environ.get("SENSEVOICE_FRONTEND", model / "assets/frontend.json"),
             plugin=os.environ.get("SENSEVOICE_PLUGIN", os.environ.get("SENSEVOICE_PLUGIN_PATH", root / "build/ffn_w4bf16_edge/libsensevoice_ffn_w4bf16.so")),
             binding_dir=os.environ.get("SENSEVOICE_BINDING_DIR", root / "build/python"),
-            partial=True, silence_ms=silence_ms)
+            partial=False, event_driven=True, silence_ms=silence_ms)
 
     def start_task(self, task_id):
         if not callable(getattr(self.runtime, 'start_task', None)):
@@ -41,8 +41,17 @@ class NativeASR:
     def accept(self, pcm, task_id=None):
         if not isinstance(pcm, bytes) or len(pcm) % 2:
             raise ValueError("PCM must be bytes containing whole PCM16LE samples")
-        return (self.runtime.accept_pcm16(pcm) if task_id is None else
-                self.runtime.accept_pcm16(pcm, task_id=task_id))
+        return self.runtime.accept_pcm16(pcm, task_id=task_id)
+
+    def recognize_snapshot(self, task_id):
+        return self.runtime.recognize_snapshot(task_id=task_id)
+
+    def get_snapshot(self, task_id):
+        """Return the latest snapshot only when this task has not changed."""
+        return self.runtime.recognize_snapshot(task_id=task_id)
+
+    def reset(self, task_id):
+        return self.runtime.reset(task_id)
 
     def finish(self, task_id=None):
         return self.runtime.finish() if task_id is None else self.runtime.finish(task_id=task_id)
