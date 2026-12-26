@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import asyncio,json,time,wave,subprocess,math,struct,os
+from datetime import datetime
 from pathlib import Path
 import websockets
 ROOT=Path(__file__).resolve().parents[1]
@@ -25,15 +26,23 @@ async def start(w,name):
  return j
 async def send(w,op,**kw):await w.send(json.dumps({'op':op,**kw},ensure_ascii=False))
 async def receive_audio(w,name,cancel=False,disconnect=False,first=None):
- pcm=bytearray();seq=0;g=None;begun=time.monotonic()
+ pcm=bytearray();seq=0;g=None;begun=time.monotonic();previous_arrival=None;chunk_log=[]
  while True:
   j=await event(w)
   if j['type']=='audio':
    assert j['seq']==seq and j['sample_start']==len(pcm)//2,j
    if g is None:g=j['generation']
    assert g==j['generation']
+   metadata_time=time.monotonic()
    b=await asyncio.wait_for(w.recv(),10);assert isinstance(b,bytes) and len(b)==j['samples']*2
    pcm.extend(b);seq+=1
+   now=time.monotonic(); wall=datetime.now().astimezone().isoformat(timespec='milliseconds')
+   entry={'wall_time':wall,'seq':j['seq'],'sample_start':j['sample_start'],'samples':j['samples'],
+          'audio_ms':j['samples']/24.0,'metadata_to_pcm_ms':(now-metadata_time)*1000,
+          'since_receive_start_ms':(now-begun)*1000,
+          'inter_chunk_arrival_ms':None if previous_arrival is None else (now-previous_arrival)*1000}
+   previous_arrival=now;chunk_log.append(entry)
+   print('[PCM] '+json.dumps(entry,ensure_ascii=False),flush=True)
    if first and not first.is_set():first.set()
    if disconnect:return {'disconnected_after_samples':len(pcm)//2}
    if cancel:await send(w,'cancel');cancel=False
@@ -45,7 +54,7 @@ async def receive_audio(w,name,cancel=False,disconnect=False,first=None):
     assert math.isfinite(rms) and rms>0, 'Nonfinite or silent PCM'
     j['rms']=rms
    with wave.open(str(RESULTS/(name+'.wav')),'wb') as f:f.setparams((1,2,24000,0,'NONE','not compressed'));f.writeframes(pcm)
-   return {**j,'received_chunks':seq,'receive_ms':(time.monotonic()-begun)*1000}
+   return {**j,'received_chunks':seq,'receive_ms':(time.monotonic()-begun)*1000,'chunk_timing':chunk_log}
   else:raise AssertionError(j)
 def memory():
  row={}
