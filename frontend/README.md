@@ -4,7 +4,7 @@
 
 ## 移植清单
 
-复制本目录 `fromtend/` 和相邻 `models/`。另准备目标设备兼容的 **ONNX Runtime CPU 原生 SDK**，必须包括 include/ 和 lib/。
+复制本目录 `frontend/` 和相邻 `models/`。另准备目标设备兼容的 **ONNX Runtime CPU 原生 SDK**，必须包括 include/ 和 lib/。
 
 - Jetson 使用 **Linux aarch64/ARM64** SDK，不能使用当前服务器的 x64 SDK或扩展二进制。
 - 本包内嵌 kaldi-native-fbank C/C++ 源码、pybind11 2.12 头文件及许可证，不再引用其他项目。
@@ -16,7 +16,7 @@
 
 ```
 workspace/
-  fromtend/             # 本源码包
+  frontend/             # 本源码包
   models/               # silero_vad.onnx, turnsense_int8.onnx, am.mvn
   ort-arm64/            # 用户准备的 include/ 和 lib/
   build/               # 本机编译产生
@@ -32,7 +32,7 @@ export ONNXRUNTIME_ROOT=/path/workspace/ort-arm64
 export BUILD_DIR=/path/workspace/build
 export INSTALL_DIR=/path/workspace/install
 export PYTHON=python3
-bash /path/workspace/fromtend/build.sh
+bash /path/workspace/frontend/build.sh
 export PYTHONPATH="$INSTALL_DIR${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -83,7 +83,7 @@ with StreamingFrontend('/path/models', silence_ms=300, turn_interval_ms=100) as 
 replay.py 仅依赖 numpy+标准库，输入须为16kHz单声道PCM16 WAV：
 
 ```bash
-python /path/workspace/fromtend/replay.py --models /path/workspace/models --audio /path/test16k.wav
+python /path/workspace/frontend/replay.py --models /path/workspace/models --audio /path/test16k.wav
 ```
 
 默认额外追加500ms模拟尾部静音，`--tail-ms 0`可关闭。仅打印决策，不实际播放。

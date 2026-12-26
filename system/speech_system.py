@@ -362,8 +362,9 @@ class SpeechSystem:
     owners before admission of another request.
     """
 
-    def __init__(self, model, tts, debug_timing=False, memory_debug=None):
+    def __init__(self, model, tts, debug_timing=False, memory_debug=None, debug_qwen_tokens=False):
         self.model, self.tts = model, tts
+        self.debug_qwen_tokens = debug_qwen_tokens
         self.memory_debug = memory_debug
         self.debug_timing = debug_timing
         self.lock = asyncio.Lock()
@@ -423,6 +424,10 @@ class SpeechSystem:
                     if chunk.text:
                         stats.setdefault('qwen_first_delta_ms', (time.perf_counter() - start) * 1000)
                     stats['qwen_output_tokens'] = stats.get('qwen_output_tokens', 0) + len(getattr(chunk, 'token_ids', ()))
+                    if self.debug_qwen_tokens and getattr(chunk, 'token_ids', None):
+                        print('[qwen-token] ' + json.dumps({'ids': list(chunk.token_ids), 'text': chunk.text,
+                              'finished': chunk.finished, 'reason': getattr(getattr(chunk, 'reason', None), 'name', None)}, ensure_ascii=False),
+                              file=sys.stderr, flush=True)
                     if chunk.finished:
                         stats['qwen_finished_ms'] = (time.perf_counter() - start) * 1000
                     put(chunk)
@@ -652,7 +657,8 @@ async def main(args):
             source = wav_source(args.asr_wav) if args.asr_wav else microphone_source(args.input_device)
             audio_inputs = asr_texts(asr, source, args.debug_timing)
         print('模型已常驻加载（无 WebSocket），音频格式：24 kHz / mono / PCM s16le。', file=sys.stderr)
-        system = SpeechSystem(model, tts, debug_timing=args.debug_timing, memory_debug=memory)
+        system = SpeechSystem(model, tts, debug_timing=args.debug_timing, memory_debug=memory,
+                              debug_qwen_tokens=args.debug_qwen_tokens)
         output = Path(args.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         if args.frontend:
@@ -752,6 +758,8 @@ if __name__ == '__main__':
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=256)
     parser.add_argument('--timeout', type=float, default=180)
+    parser.add_argument('--debug-qwen-tokens', action='store_true',
+                        help='Print native Qwen token IDs alongside decoded text')
     parser.add_argument('--debug-timing', action='store_true',
                         help='Print live pipeline timing events and per-chunk arrival times')
     parser.add_argument('--drop-caches-after-qwen', '--drop-caches-after-load', action='store_true',

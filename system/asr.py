@@ -118,13 +118,18 @@ async def microphone_source(device=None):
     except ImportError as exc:
         raise RuntimeError('Microphone mode needs sounddevice + PortAudio; WAV mode does not') from exc
     loop = asyncio.get_running_loop()
-    queue = asyncio.Queue(maxsize=50)
+    queue = asyncio.Queue(maxsize=250)
     failed = loop.create_future()
+    dropped = 0
     def deliver(pcm, status):
+        nonlocal dropped
         if failed.done():
             return
-        if status or queue.full():
-            failed.set_result(RuntimeError(f'Microphone overflow/status: {status}; stopping rather than dropping PCM'))
+        if status:
+            failed.set_result(RuntimeError(f'Microphone device status: {status}; stopping rather than dropping PCM'))
+        elif queue.full():
+            dropped += 1
+            failed.set_result(RuntimeError(f'Microphone consumer fell behind ({dropped} blocks); stopping rather than dropping PCM'))
         else:
             queue.put_nowait(pcm)
     def callback(indata, frames, time_info, status):
