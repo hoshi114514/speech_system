@@ -2,7 +2,7 @@
 
 本目录不是生产 `/home/liuheng/speech_system`。工作站完整命令、SDK 版本及验证范围见上级 `README.md` 与 `provenance.json`；当前 RTX 4090 SM89 构建不能作为 Jetson 验证或部署 engine。
 
-`qwen/` 只放代码；模型输入和生成的 TensorRT engine 都放在仓库根目录 `models/qwen/llm/`。脚本按自身位置定位目录，从仓库任意路径执行都不需要软链接。
+`qwen/` 只放源码、脚本和 runtime 源码/编译产物；模型输入文件和最终 TensorRT engine 都放在仓库根目录 `models/qwen/llm/`。最终 engine 固定为 `models/qwen/llm/llm.engine`，不创建 `engine/` 子目录，也不把 runtime 移到 `models/`。
 
 ## 实验性 PredGen 线性草稿验证（独立 engine）
 
@@ -14,12 +14,14 @@
 # 从 jetson_qwen_test 运行，沿用上级 README 的 Python/TRT/CUDA 环境；不要覆盖原模型。
 export QWEN_PLATFORM=workstation QWEN_CUDA_ARCH=89 QWEN_MAX_DRAFT_TOKENS=100
 source qwen/env.sh
+# 从 models/qwen/llm/ 读取并把最终 engine 写回同一目录
 export QWEN_ONNX_DIR="$PWD/models/qwen/llm"
-export QWEN_PREDGEN_ENGINE_DIR="$PWD/qwen/build/predgen100/engine-sm89"
-# 仅首次构建；已有 llm.engine 时默认拒绝覆盖。生成的 ONNX 位置见构建日志。
+export EDGELLM_MODEL_DIR="$PWD/models/qwen/llm"
+export QWEN_PREDGEN_ENGINE_DIR="$EDGELLM_MODEL_DIR"
+# 仅首次构建；已有 models/qwen/llm/llm.engine 时默认拒绝覆盖。
 bash qwen/build_engine.sh
-# 源码变更后需重编 owned runtime；本次工作站验证已单独构建如下目录。
-export QWEN_BINDING_DIR="$PWD/qwen/build/predgen100/runtime"
+# runtime 编译产物仍在 qwen/build/，这里显式选择它
+export QWEN_BINDING_DIR="$PWD/qwen/build/qwen-owned"
 export EDGELLM_MODEL_DIR="$QWEN_PREDGEN_ENGINE_DIR"
 "$PYTHON" qwen/tools/test_predgen_three_api.py
 ```

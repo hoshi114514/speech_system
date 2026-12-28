@@ -38,9 +38,9 @@ fi
 [[ "$#" -eq 0 ]] || { printf '%s\n' 'Usage: build_engine.sh [--overwrite]'; exit 1; }
 CAP="${QWEN_MAX_DRAFT_TOKENS-100}"
 [[ "$CAP" =~ ^0*([1-9][0-9]?|100)$ ]] || fail "QWEN_MAX_DRAFT_TOKENS must be in [1, 100]"
-ENGINE_DIR="${QWEN_PREDGEN_ENGINE_DIR:-$ROOT/build/predgen$CAP/engine-sm${QWEN_CUDA_ARCH:-87}}"
+# The published engine has one fixed model location; do not place engines under qwen/.
+ENGINE_DIR="$EDGELLM_MODEL_DIR"
 SOURCE_DIR="${QWEN_ONNX_DIR:-$EDGELLM_MODEL_DIR}"
-[[ "$(realpath -m "$SOURCE_DIR")" != "$(realpath -m "$ENGINE_DIR")" ]] || fail "Use a separate verification output directory"
 [[ -f "$SOURCE_DIR/model.onnx" ]] || { printf 'Missing %s/model.onnx\n' "$SOURCE_DIR" >&2; exit 1; }
 if [[ -e "$ENGINE_DIR/llm.engine" && "$OVERWRITE" != 1 ]]; then
     printf 'Refusing to overwrite %s/llm.engine; use --overwrite to back up engine/config only.\n' "$ENGINE_DIR" >&2

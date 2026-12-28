@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from edge_llm import MAX_DRAFT_TOKENS, EdgeLLM, PredGenPrepared, PredGenVerification  # noqa: E402
 
-ENGINE = Path(os.environ.get("EDGELLM_MODEL_DIR", ROOT / "build/predgen100/engine-sm89"))
+ENGINE = Path(os.environ.get("EDGELLM_MODEL_DIR", ROOT.parent / "models/qwen/llm"))
 PROMPT = "请创作一首三十六行的中文长诗，描写山林从清晨到夜晚的变化，每行七个字，只输出诗句，不要解释。"
 
 
