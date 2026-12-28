@@ -381,21 +381,27 @@ class SpeechSystem:
             matches = await asyncio.get_running_loop().run_in_executor(drafts.pool, drafts.require_candidate, key)
             if not matches:
                 return {'complete': False, 'release_skipped': True, 'reason': 'prepared_mismatch'}
-            prefix = await asyncio.get_running_loop().run_in_executor(
-                drafts.pool, drafts.prefix, key, drafts.prepare_tokens)
+            prefix = None
+            if callable(getattr(drafts, 'prefix', None)):
+                prefix = await asyncio.get_running_loop().run_in_executor(
+                    drafts.pool, drafts.prefix, key, drafts.prepare_tokens)
             return await asyncio.wait_for(self._speak(None, on_text, on_audio, 256,
                 stream_factory=lambda stop: drafts.resume(key, stop), executor=drafts.pool,
-                prefix_text=prefix.text), timeout)
+                prefix_text=None if prefix is None else prefix.text), timeout)
 
     async def _speak(self, text, on_text, on_audio, max_new_tokens,
                      stream_factory=None, executor=None, prefix_text=None):
         start = time.perf_counter()
         stats = {'text': '', 'samples': 0, 'chunks': 0}
         def timing(stage, **values):
+            wall_time = time.time()
+            wall_clock = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(wall_time)) + \
+                f'.{int((wall_time % 1) * 1000):03d}'
             if self.memory_debug is not None and stage != 'pcm_chunk_ready':
                 self.memory_debug.snapshot(stage)
             if self.debug_timing:
                 print('\n[timing] ' + json.dumps({'stage': stage,
+                      'wall_time': wall_time, 'wall_clock': wall_clock,
                       'since_request_ms': round((time.perf_counter() - start) * 1000, 2),
                       **values}, ensure_ascii=False), file=sys.stderr, flush=True)
         timing('request_start')
@@ -689,6 +695,10 @@ async def main(args):
                 await asyncio.to_thread(drop_file_caches)
                 memory.snapshot('after frontend file cache reclaim')
             def frontend_event(event):
+                wall_time = time.time()
+                event = {**event, 'wall_time': wall_time,
+                         'wall_clock': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(wall_time)) +
+                         f'.{int((wall_time % 1) * 1000):03d}'}
                 print('[frontend] ' + json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
             drafts = Drafts(model, on_event=frontend_event,
                             prepare_tokens=args.frontend_prepare_tokens)

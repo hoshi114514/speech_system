@@ -13,7 +13,6 @@ import sys
 import sysconfig
 import threading
 import time
-import time
 from types import SimpleNamespace
 
 
@@ -67,15 +66,7 @@ class Drafts:
         self.error = None
         self.eligible = False
 
-    def _event(self, event, started=None, **extra):
-        now = time.time()
-        payload = dict(event, system_time=now,
-                       system_time_iso=time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now)),
-                       system_time_ms=int(now * 1000), **extra)
-        if started is not None:
-            payload['duration_ms'] = round((time.perf_counter() - started) * 1000, 3)
-        self.on_event(payload)
-
+    def cancel(self):
         with self.lock:
             self.stop.set()
             self.pending = None
@@ -106,22 +97,21 @@ class Drafts:
                 uid, candidate = self.turn, self.candidate
                 stop = self.stop = threading.Event()
             try:
-                started = time.perf_counter()
-                self._event({'event': 'prepare_started', 'utterance': uid,
-                             'version': key[1], 'text': text,
-                             'has_candidate': candidate is not None})
+                self.on_event({'event': 'prepare_started', 'utterance': uid,
+                               'version': key[1], 'text': text,
+                               'has_candidate': candidate is not None})
                 prepared = self.model.prepare(
                     text, history=self.session, max_draft_tokens=self.prepare_tokens,
                     temperature=0.7, top_p=0.9, top_k=50, cancel_event=stop)
-                self._event({'event': 'prepare_finished', 'utterance': uid,
-                             'version': key[1], 'text': text}, started=started)
+                self.on_event({'event': 'prepare_finished', 'utterance': uid,
+                               'version': key[1], 'text': text})
                 with self.lock:
                     if uid == self.turn:
                         self.prepared, self.candidate = prepared, prepared.candidate
             except Exception as exc:
-                self._event({'event': 'prepare_failed', 'utterance': uid,
-                             'version': key[1], 'cancelled': stop.is_set(),
-                             'error': str(exc)}, started=started)
+                self.on_event({'event': 'prepare_failed', 'utterance': uid,
+                               'version': key[1], 'cancelled': stop.is_set(),
+                               'error': str(exc)})
                 with self.lock:
                     if uid == self.turn and not stop.is_set():
                         self.error = exc
@@ -133,17 +123,11 @@ class Drafts:
         return bool(valid and prepared is not None)
 
     def prefix(self, key, count):
-        started = time.perf_counter()
         with self.lock:
             prepared = self.prepared
         if not self.require_candidate(key):
             raise RuntimeError('Prepared candidate missing/stale')
-        result = self.model.output_token(prepared, count)
-        self._event({'event': 'output_token_finished', 'utterance': key[0],
-                     'version': key[1], 'count': count,
-                     'emitted_tokens': result.emitted_tokens,
-                     'remaining_tokens': result.remaining_tokens}, started=started)
-        return result
+        return self.model.output_token(prepared, count)
 
     def resume(self, key, stop):
         if not self.require_candidate(key):
@@ -152,8 +136,6 @@ class Drafts:
             prepared = self.prepared
         stream = self.model.finalize(prepared, commit=True, cancel_event=stop,
                                      max_new_tokens=256)
-        finalize_started = time.perf_counter()
-        self._event({'event': 'finalize_started', 'utterance': key[0], 'version': key[1]})
         terminal = False
         try:
             for chunk in stream:
@@ -162,8 +144,6 @@ class Drafts:
                 terminal = chunk.finished and chunk.reason.name == 'END_ID'
                 yield chunk
             result = stream.result
-            self._event({'event': 'finalize_finished', 'utterance': key[0],
-                         'version': key[1]}, started=finalize_started)
             if not terminal or result is None or result.cancelled or stop.is_set():
                 raise RuntimeError('Qwen resume incomplete')
             with self.lock:
@@ -192,9 +172,6 @@ class Gate:
         self.preroll = max(1024, round(preroll_ms * 32))
         self.on_event = on_event
         self.position = self.next_turn = self.uid = self.version = 0
-        self.vad_frame_count = 0
-        self.vad_processing_ms = 0.0
-        self.speech_end_wall = None
         self.active = self.ended = self.released = self.complete = False
         self.task_open = False
         self.task_samples = self.snapshot_samples = 0
@@ -314,12 +291,9 @@ class Gate:
             return None
         if kind == 'end':
             self.ended = True
-            self.speech_end_wall = time.time() - self.silence / 16000
             self.on_event({'event': 'vad_end', 'utterance': self.uid,
-                           'audio_s': self.position / 16000, 'turn_complete': self.complete,
-                           'speech_end_wall_time': self.speech_end_wall,
-                           'speech_end_iso': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(self.speech_end_wall)),
-                           'text': self.text})
+                           'audio_s': self.position / 16000, 'text': self.text,
+                           'turn_complete': self.complete})
             if self.text and self.complete and self.prepared_text:
                 self.semantic_key = self.key
                 self.released = True
@@ -360,10 +334,7 @@ async def run_frontend(source, gate, respond):
             for raw, frame in frames.feed(pcm):
                 position += 512
                 preroll.append(raw)
-                frame_started = time.perf_counter()
                 probability = await asyncio.to_thread(gate.vad.process, frame)
-                gate.vad_frame_count += 1
-                gate.vad_processing_ms += (time.perf_counter() - frame_started) * 1000
                 if probability >= .5:
                     if not vad_active or gate.released:
                         vad_active = True
@@ -409,11 +380,7 @@ async def run_frontend(source, gate, respond):
                             gate.on_event({'event': 'release_skip', 'reason': 'candidate_unready_or_stale',
                                            'utterance': k[0]})
                             return
-                        await respond(k, speech_end_wall_time=gate.speech_end_wall,
-                                      frontend_timing={'vad_frames': gate.vad_frame_count,
-                                                       'vad_processing_ms': round(gate.vad_processing_ms, 3),
-                                                       'vad_avg_frame_ms': round(gate.vad_processing_ms / gate.vad_frame_count, 3)
-                                                       if gate.vad_frame_count else None})
+                        await respond(k)
                 response = asyncio.create_task(reply())
                 responses.add(response)
             if event['kind'] == 'eos':
