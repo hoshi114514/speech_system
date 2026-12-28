@@ -81,6 +81,9 @@ class Drafts:
 
     def prepare(self, key, text):
         with self.lock:
+            # A newer ASR revision supersedes an in-flight speculative prepare.
+            # Signal the native prepare worker to stop before queueing the new text.
+            self.stop.set()
             self.pending = (key, text)
             self.eligible = True
             if self.worker is None or self.worker.done():
@@ -101,7 +104,8 @@ class Drafts:
                                'version': key[1], 'text': text,
                                'has_candidate': candidate is not None})
                 prepared = self.model.prepare(
-                    text, history=self.session, max_draft_tokens=self.prepare_tokens,
+                    text, verified=candidate, history=self.session,
+                    max_draft_tokens=self.prepare_tokens,
                     temperature=0.7, top_p=0.9, top_k=50, cancel_event=stop)
                 self.on_event({'event': 'prepare_finished', 'utterance': uid,
                                'version': key[1], 'text': text})
@@ -357,10 +361,9 @@ async def run_frontend(source, gate, respond):
                         vad_ended = True
                         await enqueue({'kind': 'end', 'position': position})
                     else:
-                        # VAD-only silence is never sent to the ASR decision queue.
-                        if not fallback_sent and elapsed >= gate.fallback:
-                            fallback_sent = True
-                            await enqueue({'kind': 'fallback', 'position': position})
+                        # Trailing silence is consumed only by VAD.  Do not run
+                        # a second ASR snapshot before the 300 ms VAD end.
+                        pass
         await enqueue({'kind': 'eos', 'position': position})
 
     async def decision_loop():
