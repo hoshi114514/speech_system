@@ -7,7 +7,7 @@ from array import array
 
 @asynccontextmanager
 async def audio_sink(wav, device=None):
-    if device in (None, 'none', 'default'):
+    if device in (None, 'none'):
         yield wav.writeframesraw
         return
 
