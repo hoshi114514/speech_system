@@ -6,10 +6,16 @@ import threading
 import time
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from edge_llm import EdgeLLM
+import os
+# Short reference budgets exercise explicit backwards compatibility, not the new default.
+os.environ.setdefault('QWEN_MAX_DRAFT_TOKENS', '8')
+from edge_llm import EdgeLLM, MAX_DRAFT_TOKENS
 root=Path(__file__).resolve().parents[1]
 records=[]
-with EdgeLLM(root/'build/predgen/engine-sm89', history=False) as m:
+# These historical reference fixtures intentionally use small output budgets.
+assert MAX_DRAFT_TOKENS == 8, 'run this compatibility fixture with QWEN_MAX_DRAFT_TOKENS=8'
+engine = Path(os.environ.get('EDGELLM_MODEL_DIR', root/'build/predgen100/engine-sm89'))
+with EdgeLLM(engine, history=False) as m:
     def req(text,length=32):
         return m._prepare(text,False,length,temperature=1.,top_p=1.,top_k=1)[0]
     draft=m.draft('你今天')
@@ -23,7 +29,7 @@ with EdgeLLM(root/'build/predgen/engine-sm89', history=False) as m:
     assert np.array_equal(np.argmax(sequential_matrix,axis=1),np.argmax(matrix,axis=1))
     assert float(np.max(sequential_deltas)) < .25
     from safetensors.numpy import load_file
-    vocab_map=next(iter(load_file(str(root/'build/predgen/engine-sm89/vocab_map.safetensors')).values())).reshape(-1)
+    vocab_map=next(iter(load_file(str(engine/'vocab_map.safetensors')).values())).reshape(-1)
     sequential_ranks=[]
     for i,token in enumerate(ids):
         j=int(np.flatnonzero(vocab_map==token)[0])
@@ -113,5 +119,5 @@ with EdgeLLM(root/'build/predgen/engine-sm89', history=False) as m:
     finally: timer.join()
     assert interrupted.cancelled and not mid_session._turns
     assert '391' in m.generate('请计算17乘以23，只回答最终的阿拉伯数字。',top_k=1,max_new_tokens=32)
-(root/'build/predgen/native-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
+(root/'build/predgen100/native-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
 print(json.dumps(records,ensure_ascii=False),flush=True)

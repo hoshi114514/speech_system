@@ -3,10 +3,16 @@ import sys,json,threading
 from pathlib import Path
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from edge_llm import EdgeLLM
+import os
+# Short reference budgets exercise explicit backwards compatibility, not the new default.
+os.environ.setdefault('QWEN_MAX_DRAFT_TOKENS', '8')
+from edge_llm import EdgeLLM, MAX_DRAFT_TOKENS
 root=Path(__file__).resolve().parents[1]
 records=[]
-with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
+# These historical reference fixtures intentionally use small output budgets.
+assert MAX_DRAFT_TOKENS == 8, 'run this compatibility fixture with QWEN_MAX_DRAFT_TOKENS=8'
+engine = Path(os.environ.get('EDGELLM_MODEL_DIR', root/'build/predgen100/engine-sm89'))
+with EdgeLLM(engine,history=False) as m:
     def request(text,budget=24,session=False):
         return m._prepare(text,session,budget,temperature=1.,top_p=1.,top_k=1)[0]
     for k in (3,5):
@@ -18,7 +24,7 @@ with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
             assert result.reused_input_tokens>=m.persona_cache_tokens
             assert result.reused_input_tokens+result.computed_input_tokens==result.prompt_tokens+len(incoming)
             assert result.verified_positions==len(incoming)
-            assert result.next_candidate.ids==tuple(result.output_ids[:8])
+            assert result.next_candidate.ids==tuple(result.output_ids[:MAX_DRAFT_TOKENS])
             assert not s._turns
             records.append({'k':k,'text':text,'incoming_ids':incoming,'updated_candidate_ids':list(result.next_candidate.ids),
                 'ranks':result.ranks,'accepted':result.accepted_ids,'output':result.output_text,
@@ -83,5 +89,5 @@ with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
     assert rb.output_ids==fb.output_ids
     records.append({'multi_round_reused':ra.reused_input_tokens,'other_session_reused':rb.reused_input_tokens,
         'session_no_foreign_history':not b._turns})
-(root/'build/predgen/prefix-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
+(root/'build/predgen100/prefix-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
 print(json.dumps(records,ensure_ascii=False),flush=True)

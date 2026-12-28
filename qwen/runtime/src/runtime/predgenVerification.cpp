@@ -1,12 +1,40 @@
 // Experimental bounded linear draft verification, app-owned (no SDK changes).
 #include "runtime/llmInferenceRuntime.h"
+#include "runtime/streaming.h"
+#include "tokenizer/tokenizer.h"
 #include "common/checkMacros.h"
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 #include <chrono>
 #include <cmath>
 
 namespace trt_edgellm { namespace rt {
+namespace {
+constexpr int32_t kMaxDraftTokens = 100;
+
+int32_t draftLimit()
+{
+    auto const* env = std::getenv("QWEN_MAX_DRAFT_TOKENS");
+    if (!env) return kMaxDraftTokens;
+    int32_t limit = 0;
+    for (; *env; ++env)
+    {
+        check::check(*env >= '0' && *env <= '9', "QWEN_MAX_DRAFT_TOKENS must be an integer in [1, 100]");
+        limit = limit * 10 + (*env - '0');
+        check::check(limit <= kMaxDraftTokens, "QWEN_MAX_DRAFT_TOKENS exceeds 100");
+    }
+    check::check(limit > 0, "QWEN_MAX_DRAFT_TOKENS must be positive");
+    return limit;
+}
+
+void checkDraftProfile(nvinfer1::Dims const& shape, int32_t limit)
+{
+    check::check(shape.nbDims == 2 && shape.d[1] >= limit + 1,
+        "Insufficient last_token_ids prefill profile for configured QWEN_MAX_DRAFT_TOKENS; rebuild verification engine");
+}
+} // namespace
+
 LLMInferenceRuntime::ChoiceScores LLMInferenceRuntime::scoreChoices(
     LLMGenerationRequest const& request, std::vector<std::string> const& choices,
     bool diagnosticFullLogits, cudaStream_t stream, LLMGenerationRequest const* rollbackRequest)
@@ -137,7 +165,7 @@ LLMInferenceRuntime::ChoiceScores LLMInferenceRuntime::scoreChoices(
 LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     LLMGenerationRequest const& request, std::vector<int32_t> const& candidates,
     int32_t acceptTopK, cudaStream_t stream, std::vector<int32_t> const& forcedPrefix,
-    bool diagnosticSequential, bool streamOutput, bool pauseAtBudget)
+    bool diagnosticSequential, bool streamOutput, bool pauseAtBudget, bool validationOnly)
 {
     check::check(request.requests.size() == 1 && !hasDraftModel() && !mVisionRunner && !mAudioRunner
         && !mActionRunner && mDeployment.base.numLinearAttnLayers == 0 && !mDeployment.base.useTrtNativeOps
@@ -153,18 +181,17 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     auto cancelled = [&]() { return !request.streamChannels.empty() && request.streamChannels[0]
         && request.streamChannels[0]->isCancelled(); };
     check::check(!cancelled(), "Verification cancelled before prefill");
-    check::check((!candidates.empty() || pauseAtBudget) && candidates.size() <= 8 && (acceptTopK == 3 || acceptTopK == 5)
-        && request.maxGenerateLength >= static_cast<int32_t>(candidates.size())
-        && request.topK == 1 && request.temperature == 1.0f && request.topP == 1.0f,
-        "Expected 1..8 candidate IDs, accept_top_k 3/5, greedy continuation and sufficient output budget");
+    auto const limit = draftLimit();
+    check::check((!candidates.empty() || (pauseAtBudget && !validationOnly)) && candidates.size() <= static_cast<size_t>(limit)
+        && request.maxGenerateLength >= static_cast<int32_t>(candidates.size()),
+        "Expected candidate IDs within configured draft and output budgets");
     auto shape = mBaseExecutor->getProfileShape("last_token_ids", 0, nvinfer1::OptProfileSelector::kMAX);
-    check::check(shape.nbDims == 2 && shape.d[1] >= (pauseAtBudget?9:static_cast<int64_t>(candidates.size()+1)),
-        "Engine lacks multi-position verification profile; build a separate verification engine");
+    checkDraftProfile(shape, limit);
     LLMGenerationRequest::FormattedRequest formatted;
     mTokenizer->applyChatTemplate(request.requests[0], formatted, request.applyChatTemplate,
         request.addGenerationPrompt, request.enableThinking);
     auto prompt = mTokenizer->encode(formatted.formattedCompleteRequest, false);
-    check::check(forcedPrefix.size() <= 8, "Diagnostic forced prefix is bounded to 8 IDs");
+    check::check(forcedPrefix.size() <= static_cast<size_t>(limit), "Diagnostic prefix exceeds configured draft budget");
     prompt.insert(prompt.end(), forcedPrefix.begin(), forcedPrefix.end());
     int32_t const p = prompt.size(), n = candidates.size(), v = mDeployment.base.outputVocabSize;
     check::check(p > 0 && p+n <= mDeployment.base.maxSupportedInputLength
@@ -281,6 +308,8 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
         result.acceptedIds.push_back(candidates[i]);
         if(candidates[i]==result.eosId) break;
     }
+    result.rejectedIndex = static_cast<int32_t>(result.acceptedIds.size()) < n
+        ? static_cast<int32_t>(result.acceptedIds.size()) : -1;
     int accepted=result.acceptedIds.size();
     // Discard rejected/suffix KV logically: subsequent decode overwrites these slots.
     // resetForNewSequences installs exact written-prefix start index on device.
@@ -288,9 +317,22 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     cache.resetForNewSequences(mHostReuseKVCacheLengths,stream);
     result.verificationSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-verificationStart).count();
     auto const continuationStart=std::chrono::steady_clock::now();
+    if (validationOnly)
+    {
+        result.outputIds.clear();
+        result.outputText.clear();
+        result.acceptedText.clear();
+        result.bonusId = 0;
+        result.paused = false;
+        result.writtenKV = p + accepted;
+        result.lease = mActiveLease;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return result;
+    }
     DecodingInferenceContext context;
     context.initialize(1,request.maxGenerateLength,std::nullopt,OptionalInputTensors{},"",stream);
-    context.temperature=1.0f; context.topP=1.0f; context.topK=1;
+    // Legacy requests supply greedy parameters. Strict refill honors the caller's sampling.
+    context.temperature=request.temperature; context.topP=request.topP; context.topK=request.topK;
     if(streamOutput)
     {
         check::check(!diagnosticSequential && !request.streamChannels.empty() && request.streamChannels[0],
@@ -359,18 +401,106 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     result.outputText=mTokenizer->decode(result.outputIds,true);
     return result;
 }
+LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraftOnly(
+    LLMGenerationRequest const& request, std::vector<int32_t> const& candidates,
+    int32_t acceptTopK, cudaStream_t stream)
+{
+    // Strict three-function API: verification is validation only. The legacy
+    // implementation already performs the single multi-position forward and
+    // publishes accepted KV, but its continuation section must not run here.
+    // Use a zero continuation budget and explicitly suppress stream output;
+    // all returned IDs are candidate-derived accepted IDs only.
+    check::check(request.maxGenerateLength >= static_cast<int32_t>(candidates.size()),
+        "Verification output budget is smaller than candidate");
+    auto result = verifyDraft(request, candidates, acceptTopK, stream, {}, false, false, true, true);
+    result.outputIds.clear();
+    result.outputText.clear();
+    result.acceptedText.clear();
+    result.bonusId = 0;
+    result.paused = false;
+    return result;
+}
+
 LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::prepareCandidate(
     LLMGenerationRequest const& request,std::vector<int32_t> const& ids,int32_t topK,cudaStream_t stream)
 {
     check::check(mActiveCacheEnabled,"Prepared state requires active cache enabled");
-    check::check(request.maxGenerateLength>=1 && request.maxGenerateLength<=8,
-        "Preparation budget must be 1..8 total response tokens");
+    auto const limit = draftLimit();
+    check::check(request.maxGenerateLength >= 1 && request.maxGenerateLength <= limit,
+        "Preparation budget exceeds configured draft limit or is nonpositive");
+    // Initial preparation takes the ordinary generation path, bypassing verifyDraft.
+    checkDraftProfile(mBaseExecutor->getProfileShape("last_token_ids", 0, nvinfer1::OptProfileSelector::kMAX), limit);
+    if (ids.empty())
+    {
+        LLMGenerationResponse response;
+        // The internal length pause must not publish text or a terminal event.
+        auto silent = request;
+        silent.streamChannels.clear();
+        silent.onTokenGenerated.reset();
+        check::check(handleRequest(silent, response, stream), "Initial preparation generation failed");
+        check::check(response.outputIds.size() == 1, "Initial preparation expected one batch result");
+        DraftVerificationResult result;
+        result.outputIds = response.outputIds[0];
+        result.acceptedIds = result.outputIds;
+        result.outputText = response.outputTexts.empty() ? std::string{} : response.outputTexts[0];
+        result.acceptedText = result.outputText;
+        result.eosId = mTokenizer->getEosId();
+        // handleRequest publishes only written KV, excluding the pending last sample.
+        result.promptTokens = static_cast<int32_t>(mActiveTokenIds.size())
+            - static_cast<int32_t>(result.outputIds.size()) + 1;
+        result.writtenKV = static_cast<int32_t>(mActiveTokenIds.size());
+        result.paused = !result.outputIds.empty() && result.outputIds.back() != result.eosId;
+        result.lease = mActiveLease;
+        return result;
+    }
     return verifyDraft(request,ids,topK,stream,{},false,false,true);
+}
+
+LLMInferenceRuntime::PreparedTokenOutput LLMInferenceRuntime::outputPreparedTokens(
+    DraftVerificationResult& prepared, int32_t maxTokens)
+{
+    check::check(mActiveCacheEnabled && prepared.lease == mActiveLease && !prepared.cancelled
+        && !prepared.outputIds.empty()
+        && (prepared.paused || prepared.outputIds.back() == prepared.eosId)
+        && prepared.writtenKV == static_cast<int32_t>(mActiveTokenIds.size()),
+        "Prepared KV lease is stale or not paused/terminal");
+    check::check(maxTokens > 0, "Output token count must be positive");
+    check::check(prepared.outputTokensEmitted >= 0
+        && prepared.outputTokensEmitted <= static_cast<int32_t>(prepared.outputIds.size()),
+        "Prepared output cursor is invalid");
+
+    PreparedTokenOutput output;
+    int32_t const begin = prepared.outputTokensEmitted;
+    int32_t const end = std::min<int32_t>(static_cast<int32_t>(prepared.outputIds.size()), begin + maxTokens);
+    if (end > begin)
+    {
+        output.tokenIds.assign(prepared.outputIds.begin() + begin, prepared.outputIds.begin() + end);
+        std::vector<int32_t> prefix(prepared.outputIds.begin(), prepared.outputIds.begin() + end);
+        SlotStreamState decoder;
+        decoder.sentTokenCount = static_cast<size_t>(begin);
+        decoder.pendingBytes = prepared.pendingOutputBytes;
+        output.text = tokenizer::emitDelta(decoder, *mTokenizer, prefix, true);
+        prepared.outputTokensEmitted = end;
+        prepared.pendingOutputBytes = std::move(decoder.pendingBytes);
+    }
+    output.reachedEos = prepared.outputTokensEmitted > 0
+        && prepared.outputIds[prepared.outputTokensEmitted - 1] == prepared.eosId;
+    if (output.reachedEos && !prepared.pendingOutputBytes.empty())
+    {
+        SlotStreamState decoder;
+        decoder.pendingBytes = std::move(prepared.pendingOutputBytes);
+        output.text.append(tokenizer::emitDeltaFlush(decoder));
+        prepared.pendingOutputBytes.clear();
+    }
+    output.emittedTokens = prepared.outputTokensEmitted - begin;
+    output.remainingTokens = static_cast<int32_t>(prepared.outputIds.size()) - prepared.outputTokensEmitted;
+    return output;
 }
 
 LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::resumePrepared(
     DraftVerificationResult const& prepared,int32_t maxTokens,
-    std::shared_ptr<StreamChannel> const& channel,cudaStream_t stream)
+    std::shared_ptr<StreamChannel> const& channel,cudaStream_t stream,
+    float temperature, float topP, int64_t topK)
 {
     check::check(prepared.lease==mActiveLease && !prepared.cancelled && !prepared.outputIds.empty()
         && prepared.writtenKV==static_cast<int32_t>(mActiveTokenIds.size()),"Prepared KV lease is stale");
@@ -384,11 +514,19 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::resumePrepared
     auto start=std::chrono::steady_clock::now();
     DecodingInferenceContext context;
     context.initialize(1,maxTokens,std::nullopt,OptionalInputTensors{},"",stream);
-    context.temperature=1;context.topP=1;context.topK=1;
+    context.temperature=temperature;context.topP=topP;context.topK=topK;
     context.tokenIds[0]=prepared.outputIds;context.currentGenerateLengths[0]=prepared.outputIds.size();
+    context.slotStreams[0].sentTokenCount=static_cast<size_t>(prepared.outputTokensEmitted);
+    context.slotStreams[0].lastEmittedTokenCount=static_cast<size_t>(prepared.outputTokensEmitted);
+    context.slotStreams[0].pendingBytes=prepared.pendingOutputBytes;
     attachStreamChannel(channel,0);context.slotStreams[0].channel=channel;
     StreamChannelFinalizer finalizer(context,*mTokenizer);
     int32_t written=prepared.writtenKV;
+    // Ordinary generation evicts the finished slot. Restore its logical length,
+    // not its contents: the active lease still owns the same batch-one KV.
+    check::check(mHostReuseKVCacheLengths.reshape({1}), "Prepared KV length reshape failed");
+    mHostReuseKVCacheLengths.dataPointer<int32_t>()[0] = written;
+    mSharedResources->cacheManagers[0]->resetForNewSequences(mHostReuseKVCacheLengths, stream);
     auto emit=[&]() {
         bool terminal=channel->isCancelled() || context.tokenIds[0].back()==prepared.eosId
             || context.currentGenerateLengths[0]>=maxTokens;

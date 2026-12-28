@@ -381,11 +381,14 @@ class SpeechSystem:
             matches = await asyncio.get_running_loop().run_in_executor(drafts.pool, drafts.require_candidate, key)
             if not matches:
                 return {'complete': False, 'release_skipped': True, 'reason': 'prepared_mismatch'}
-            return await asyncio.wait_for(self._speak(None, on_text, on_audio, 64,
-                stream_factory=lambda stop: drafts.resume(key, stop), executor=drafts.pool), timeout)
+            prefix = await asyncio.get_running_loop().run_in_executor(
+                drafts.pool, drafts.prefix, key, drafts.prepare_tokens)
+            return await asyncio.wait_for(self._speak(None, on_text, on_audio, 256,
+                stream_factory=lambda stop: drafts.resume(key, stop), executor=drafts.pool,
+                prefix_text=prefix.text), timeout)
 
     async def _speak(self, text, on_text, on_audio, max_new_tokens,
-                     stream_factory=None, executor=None):
+                     stream_factory=None, executor=None, prefix_text=None):
         start = time.perf_counter()
         stats = {'text': '', 'samples': 0, 'chunks': 0}
         def timing(stage, **values):
@@ -397,6 +400,8 @@ class SpeechSystem:
                       **values}, ensure_ascii=False), file=sys.stderr, flush=True)
         timing('request_start')
         stop = threading.Event()
+        prefix_sent = threading.Event()
+        first_pcm_ready = threading.Event()
         chunks = queue.Queue(32)
         worker = None
         tasks = []
@@ -418,6 +423,13 @@ class SpeechSystem:
         def produce():
             stream = None
             try:
+                if prefix_text:
+                    prefix_sent.wait(30)
+                    if not prefix_sent.is_set():
+                        raise TimeoutError('CosyVoice did not accept prepared prefix')
+                    first_pcm_ready.wait(30)
+                    if not first_pcm_ready.is_set():
+                        raise TimeoutError('CosyVoice produced no first PCM packet')
                 stream = (stream_factory(stop) if stream_factory is not None else
                           self.model.stream_generate(text, max_new_tokens=max_new_tokens, cancel_event=stop))
                 for chunk in stream:
@@ -456,6 +468,12 @@ class SpeechSystem:
 
             async def send_text():
                 units = 0
+                if prefix_text:
+                    await self.tts.command('llm', {'op': 'text_delta', 'generation': r['g'], 'text': prefix_text})
+                    stats['text'] += prefix_text
+                    units += len(prefix_text)
+                    stats['first_text_ms'] = (time.perf_counter() - start) * 1000
+                    prefix_sent.set()
                 while True:
                     try:
                         chunk = chunks.get_nowait()
@@ -533,6 +551,7 @@ class SpeechSystem:
                             stats['first_speech_token_ms'] = (r['first_speech_token_at'] - start) * 1000
                             timing('first_tts_speech_token_observed',
                                    event_since_request_ms=stats['first_speech_token_ms'])
+                        first_pcm_ready.set()
                         await callback(on_audio, pcm)
                         stats['samples'] += event['samples']
                         stats['chunks'] += 1
@@ -671,7 +690,8 @@ async def main(args):
                 memory.snapshot('after frontend file cache reclaim')
             def frontend_event(event):
                 print('[frontend] ' + json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
-            drafts = Drafts(model, on_event=frontend_event)
+            drafts = Drafts(model, on_event=frontend_event,
+                            prepare_tokens=args.frontend_prepare_tokens)
             gate = Gate(vad, turn, asr, drafts, silence_ms=args.frontend_silence_ms,
                         on_event=frontend_event)
             async def respond(key):
@@ -751,6 +771,8 @@ if __name__ == '__main__':
     parser.add_argument('--frontend-models', help='Frontend assets; default FRONTEND_MODEL_DIR or models/frontend')
     parser.add_argument('--frontend-binding-dir', help='Exact native binding directory; default FRONTEND_BINDING_DIR or fromtend/build')
     parser.add_argument('--frontend-silence-ms', type=int, default=300)
+    parser.add_argument('--frontend-prepare-tokens', type=int, default=15,
+                        help='Number of prepared Qwen tokens released before finalization')
     parser.add_argument('--output-device', default='default',
                         help='Playback device name/index (default: system output); use none for WAV only')
     parser.add_argument('--input-device', help='sounddevice input device name')
@@ -775,6 +797,8 @@ if __name__ == '__main__':
         parser.error('--frontend requires --asr-wav or --microphone')
     if args.frontend_silence_ms < 0:
         parser.error('--frontend-silence-ms must be nonnegative')
+    if args.frontend_prepare_tokens < 1 or args.frontend_prepare_tokens > 100:
+        parser.error('--frontend-prepare-tokens must be in [1, 100]')
     if args.memory_interval_ms < 20:
         parser.error('--memory-interval-ms must be at least 20')
     if args.repeat < 1 or (args.repeat != 1 and args.text is None):

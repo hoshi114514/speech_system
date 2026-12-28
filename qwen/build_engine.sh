@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a verification engine in the normal flat model directory.
+# Build separately from the ordinary model and existing verification engines.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     printf '%s\n' 'Run with bash, do not source build_engine.sh.' >&2
     return 2
@@ -36,8 +36,11 @@ if [[ "${1:-}" == --overwrite ]]; then
     shift
 fi
 [[ "$#" -eq 0 ]] || { printf '%s\n' 'Usage: build_engine.sh [--overwrite]'; exit 1; }
-ENGINE_DIR="$EDGELLM_MODEL_DIR"
+CAP="${QWEN_MAX_DRAFT_TOKENS-100}"
+[[ "$CAP" =~ ^0*([1-9][0-9]?|100)$ ]] || fail "QWEN_MAX_DRAFT_TOKENS must be in [1, 100]"
+ENGINE_DIR="${QWEN_PREDGEN_ENGINE_DIR:-$ROOT/build/predgen$CAP/engine-sm${QWEN_CUDA_ARCH:-87}}"
 SOURCE_DIR="${QWEN_ONNX_DIR:-$EDGELLM_MODEL_DIR}"
+[[ "$(realpath -m "$SOURCE_DIR")" != "$(realpath -m "$ENGINE_DIR")" ]] || fail "Use a separate verification output directory"
 [[ -f "$SOURCE_DIR/model.onnx" ]] || { printf 'Missing %s/model.onnx\n' "$SOURCE_DIR" >&2; exit 1; }
 if [[ -e "$ENGINE_DIR/llm.engine" && "$OVERWRITE" != 1 ]]; then
     printf 'Refusing to overwrite %s/llm.engine; use --overwrite to back up engine/config only.\n' "$ENGINE_DIR" >&2
@@ -56,7 +59,7 @@ printf 'Build workspace and logs: %s\n' "$OUT"
 run_step "Prepare verification ONNX" "$OUT/prepare.log" "$PYTHON" -I "$ROOT/tools/prepare_predgen_engine.py" \
     --source "$SOURCE_DIR" --destination "$OUT/onnx" \
     --sdk-builder-source "$QWEN_SDK_DIR/cpp/builder/llmBuilder.cpp" \
-    --builder-output "$OUT/llmBuilder.cpp" --max-candidates "${QWEN_MAX_DRAFT_TOKENS:-8}"
+    --builder-output "$OUT/llmBuilder.cpp" --max-candidates "$CAP"
 # Recompile one C++ translation unit only; reuse builder archive and main object.
 # No modifications to SDK source/archive and no kernel rebuild.
 run_step "Compile builder" "$OUT/compile.log" "${CXX:-g++}" -std=c++17 -O3 -DNDEBUG -fPIC -Wno-deprecated-declarations \

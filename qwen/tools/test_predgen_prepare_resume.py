@@ -2,9 +2,15 @@
 import sys,json,time,threading
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from edge_llm import EdgeLLM
+import os
+# Short reference budgets exercise explicit backwards compatibility, not the new default.
+os.environ.setdefault('QWEN_MAX_DRAFT_TOKENS', '8')
+from edge_llm import EdgeLLM, MAX_DRAFT_TOKENS
 root=Path(__file__).resolve().parents[1];records=[]
-with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
+# These historical reference fixtures intentionally use small output budgets.
+assert MAX_DRAFT_TOKENS == 8, 'run this compatibility fixture with QWEN_MAX_DRAFT_TOKENS=8'
+engine = Path(os.environ.get('EDGELLM_MODEL_DIR', root/'build/predgen100/engine-sm89'))
+with EdgeLLM(engine,history=False) as m:
     # Native preparation never emits LENGTH/text_end into a supplied channel.
     text='请列出一百种动物并逐一介绍。'
     req=m._prepare(text,False,8,temperature=1.,top_p=1.,top_k=1)[0]
@@ -114,5 +120,5 @@ with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
         else:raise AssertionError('inflight prepare cancellation ignored')
     finally:timer.join()
     assert '391' in m.generate('请计算17乘以23，只回答最终的阿拉伯数字。',top_k=1,max_new_tokens=32)
-(root/'build/predgen/prepare-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
+(root/'build/predgen100/prepare-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
 print(json.dumps(records,ensure_ascii=False),flush=True)

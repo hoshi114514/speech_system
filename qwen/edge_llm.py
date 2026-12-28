@@ -19,6 +19,19 @@ DEFAULT_MODEL_DIR = Path(os.environ.get("EDGELLM_MODEL_DIR", str(_ROOT.parent / 
 DEFAULT_PERSONA_PATH = _ROOT / "persona.md"
 
 
+def _validate_draft_limit(value):
+    if type(value) is not int or not 1 <= value <= MAX_DRAFT_TOKENS:
+        raise ValueError(f"max_draft_tokens must be an integer in [1, {MAX_DRAFT_TOKENS}]")
+
+
+# Set before importing this module; the native binding independently enforces it.
+_raw_limit = os.environ.get("QWEN_MAX_DRAFT_TOKENS", "100")
+if not _raw_limit.isascii() or not _raw_limit.isdecimal() or not 1 <= int(_raw_limit) <= 100:
+    raise ValueError("QWEN_MAX_DRAFT_TOKENS must be an integer in [1, 100]")
+MAX_DRAFT_TOKENS = int(_raw_limit)
+_DEFAULT_RESPONSE_BUDGET = max(64, MAX_DRAFT_TOKENS)
+
+
 def _load_binding():
     os.environ.setdefault("EDGELLM_MMAP_EMBEDDING", "1")
     os.environ["EDGELLM_PLUGIN_PATH"] = os.environ.get(
@@ -55,6 +68,57 @@ class VerifiedDraft:
 
     def __getattr__(self, name):
         return getattr(self.diagnostics, name)
+
+
+@dataclass(frozen=True)
+class PredGenVerification:
+    """Strict verify result: accepted candidate IDs only, never generated IDs."""
+    accepted_ids: tuple
+    rejected_index: int
+    state: object
+    diagnostics: object
+
+    def __getattr__(self, name):
+        return getattr(self.diagnostics, name)
+
+
+@dataclass(frozen=True)
+class PredGenPrepared:
+    """Immutable prepare lease consumed by finalize or a subsequent prepare."""
+    owner: object
+    session: object
+    version: int
+    text: str
+    turns: tuple
+    state: object
+    accepted_ids: tuple
+    candidate: CandidateDraft
+
+    @property
+    def lease(self):
+        return self.state.lease
+
+    @property
+    def paused(self):
+        return self.state.paused
+
+    @property
+    def output_tokens_emitted(self):
+        return self.state.output_tokens_emitted
+
+    @property
+    def remaining_output_tokens(self):
+        return max(0, len(self.accepted_ids) - self.output_tokens_emitted)
+
+
+@dataclass(frozen=True)
+class OutputTokenChunk:
+    """A consumed slice of prepared output; contains no generated continuation."""
+    token_ids: tuple
+    text: str
+    emitted_tokens: int
+    remaining_tokens: int
+    reached_eos: bool
 
 
 @dataclass(frozen=True)
@@ -331,10 +395,109 @@ class EdgeLLM:
                     'wall_ms': (time.perf_counter()-start)*1000,
                     'native': native}
 
-    def draft(self, text, *, max_draft_tokens=8, history=None):
-        """Generate at most eight original full-vocabulary IDs, with no history commit."""
-        if type(max_draft_tokens) is not int or not 1 <= max_draft_tokens <= 8:
-            raise ValueError("max_draft_tokens must be in [1, 8]")
+    # Strict experimental PredGen API. These are the only new public flow methods;
+    # prepare/verify/finalize intentionally keep validation and continuation separate.
+    def verify(self, text, candidate, *, accept_top_k=3, history=None, cancel_event=None):
+        """Validate candidate IDs only; never samples continuation or emits text."""
+        if type(accept_top_k) is not int or accept_top_k not in (3, 5):
+            raise ValueError("accept_top_k must be 3 or 5")
+        if isinstance(candidate, PredGenPrepared):
+            candidate = candidate.candidate
+        if not isinstance(candidate, CandidateDraft) or candidate.owner is not self:
+            raise ValueError("candidate must be a draft created by this model")
+        if not 1 <= len(candidate.ids) <= MAX_DRAFT_TOKENS:
+            raise ValueError("candidate exceeds configured draft limit or is empty")
+        with self._lock:
+            request, session, _ = self._prepare(text, history, len(candidate.ids),
+                temperature=1., top_p=1., top_k=1)
+            if session is not candidate.session or (session is not None and session._version != candidate.version):
+                raise ValueError("candidate belongs to another or changed session")
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Verification cancelled")
+            native = self._runtime.verify_draft_only(request, list(candidate.ids), accept_top_k)
+            return PredGenVerification(tuple(native.accepted_ids), native.rejected_index,
+                native, native)
+
+    def prepare(self, text, verified=None, *, history=None, max_draft_tokens=MAX_DRAFT_TOKENS,
+                temperature=0.7, top_p=0.9, top_k=50, cancel_event=None):
+        """Prepare/fill bounded IDs, pausing at the budget without terminal state."""
+        _validate_draft_limit(max_draft_tokens)
+        self._validate(text, temperature, top_p, top_k, max_draft_tokens)
+        with self._lock:
+            session = self._session(history)
+            accepted = ()
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Preparation cancelled")
+            if isinstance(verified, PredGenVerification):
+                accepted = tuple(verified.accepted_ids)
+            elif isinstance(verified, PredGenPrepared):
+                accepted = tuple(verified.candidate.ids)
+            elif verified is not None:
+                raise ValueError("verified must be a result from verify or prepare")
+            if len(accepted) > max_draft_tokens:
+                raise ValueError("accepted IDs exceed preparation budget")
+            # Native initial preparation owns the single generation and leaves
+            # its active KV at the budget boundary. Do not generate once in
+            # Python and then run a second prepare on the same request.
+            request, session, turns = self._prepare(text, history, max_draft_tokens,
+                temperature=temperature, top_p=top_p, top_k=top_k)
+            state = self._runtime.prepare_candidate(request, list(accepted), 3)
+            # prepare_candidate's paused state contains the full bounded response
+            # and its active KV; do not substitute only the validation prefix.
+            if state.cancelled or (cancel_event is not None and cancel_event.is_set()):
+                self._runtime.discard_prepared()
+                raise RuntimeError("Preparation cancelled")
+            prepared_ids = tuple(state.output_ids)
+            if not prepared_ids:
+                prepared_ids = tuple(state.accepted_ids)
+            draft = CandidateDraft(self, session, session._version if session else 0, prepared_ids, "")
+            return PredGenPrepared(self, session, session._version if session else 0, text,
+                tuple(turns), state, prepared_ids, draft)
+
+    def output_token(self, prepared, count):
+        """Consume and return up to ``count`` prepared tokens, with no model inference.
+
+        The prepared lease stays valid. Repeated calls consume the next token slice;
+        finalize() resumes from that cursor and never re-emits an already returned ID.
+        """
+        if not isinstance(prepared, PredGenPrepared) or prepared.owner is not self:
+            raise ValueError("prepared must come from this model")
+        if type(count) is not int or not 1 <= count <= MAX_DRAFT_TOKENS:
+            raise ValueError(f"count must be an integer in [1, {MAX_DRAFT_TOKENS}]")
+        with self._lock:
+            if (self._runtime is None or prepared.state.lease != self._runtime.active_lease()
+                    or (prepared.session is not None and prepared.session._version != prepared.version)):
+                raise ValueError("prepared KV lease/session is stale; explicitly prepare again")
+            native = self._runtime.output_prepared_tokens(prepared.state, count)
+            return OutputTokenChunk(tuple(native.token_ids), native.text, native.emitted_tokens,
+                                    native.remaining_tokens, native.reached_eos)
+
+    def finalize(self, prepared, *, temperature=0.7, top_p=0.9, top_k=50,
+                 max_new_tokens=_DEFAULT_RESPONSE_BUDGET, cancel_event=None, commit=True):
+        """Resume prepared generation, optionally after a TTS/output_token barrier.
+
+        For an explicit paced flow, call output_token(prepared, count), send that
+        text downstream, wait for the consumer's signal, call output_token again
+        or finalize. Any token slice already consumed by output_token is not
+        replayed by this stream.
+        """
+        if not isinstance(prepared, PredGenPrepared) or prepared.owner is not self:
+            raise ValueError("prepared must come from this model")
+        self._validate(prepared.text, temperature, top_p, top_k, max_new_tokens)
+        with self._lock:
+            if (self._runtime is None or prepared.state.lease != self._runtime.active_lease()
+                    or (prepared.session is not None and prepared.session._version != prepared.version)):
+                raise ValueError("prepared KV lease/session is stale; explicitly prepare again")
+            if max_new_tokens < len(prepared.accepted_ids):
+                raise ValueError("max_new_tokens must cover the full prepared output")
+        handle = VerificationStream()
+        handle._iterator = self._resume_prepared(handle, prepared, max_new_tokens, cancel_event, commit,
+                                                 sampling=(temperature, top_p, top_k))
+        return handle
+
+    def draft(self, text, *, history=None, max_draft_tokens=MAX_DRAFT_TOKENS):
+        """Generate bounded original IDs, with no history commit."""
+        _validate_draft_limit(max_draft_tokens)
         self._validate(text, 1., 1., 1, max_draft_tokens)
         with self._lock:
             request, session, _ = self._prepare(text, history, max_draft_tokens,
@@ -343,7 +506,7 @@ class EdgeLLM:
             return CandidateDraft(self, session, session._version if session else 0,
                 tuple(response.output_ids[0]), response.output_texts[0])
 
-    def verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=64,
+    def verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=_DEFAULT_RESPONSE_BUDGET,
                      history=None, cancel_event=None, commit=True):
         """One causal multi-position prefill under latest text, then greedy AR.
 
@@ -362,7 +525,7 @@ class EdgeLLM:
             if (session is not candidate.session or
                     (session is not None and session._version != candidate.version)):
                 raise ValueError("candidate belongs to another or changed session")
-            if not 1 <= len(candidate.ids) <= min(8, max_new_tokens):
+            if not 1 <= len(candidate.ids) <= min(MAX_DRAFT_TOKENS, max_new_tokens):
                 raise ValueError("candidate exceeds draft/output budget")
             channel = self._binding.StreamChannel.create()
             request.stream_channels = [channel]
@@ -391,17 +554,16 @@ class EdgeLLM:
                 session._version += 1
             next_candidate = None
             if not cancelled and result.output_ids:
-                ids = tuple(result.output_ids[:8])
+                ids = tuple(result.output_ids[:MAX_DRAFT_TOKENS])
                 next_candidate = CandidateDraft(self, session, session._version if session else 0,
                     ids, "")  # IDs are authoritative; do not decode/re-encode a partial UTF-8 prefix.
             return VerifiedDraft(result, next_candidate)
 
-    def prepare_candidate(self, text, candidate=None, *, history=None, max_draft_tokens=8,
+    def prepare_candidate(self, text, candidate=None, *, history=None, max_draft_tokens=MAX_DRAFT_TOKENS,
                           accept_top_k=3, cancel_event=None):
-        """Turn-complete edge: compute TOTAL <=8 response IDs then pause, no text/history."""
+        """Turn-complete edge: compute bounded total response IDs then pause, no text/history."""
         self._validate(text,1.,1.,1,max_draft_tokens)
-        if type(max_draft_tokens) is not int or not 1<=max_draft_tokens<=8:
-            raise ValueError("max_draft_tokens must be 1..8")
+        _validate_draft_limit(max_draft_tokens)
         if type(accept_top_k) is not int or accept_top_k not in (3,5):
             raise ValueError("accept_top_k must be 3 or 5")
         if isinstance(candidate,PreparedCandidate):
@@ -412,6 +574,8 @@ class EdgeLLM:
             if candidate is not None and (not isinstance(candidate,CandidateDraft) or candidate.owner is not self
                     or candidate.session is not session or (session and candidate.version!=session._version)):
                 raise ValueError("candidate belongs to changed/foreign session")
+            if candidate is not None and not 1 <= len(candidate.ids) <= MAX_DRAFT_TOKENS:
+                raise ValueError("candidate exceeds configured draft limit or is empty")
             ids=list(candidate.ids[:max_draft_tokens]) if candidate else []
             channel=self._binding.StreamChannel.create();request.stream_channels=[channel]
             done=threading.Event()
@@ -449,16 +613,18 @@ class EdgeLLM:
             if self._runtime is not None and prepared.state.lease==self._runtime.active_lease():
                 self._runtime.discard_prepared()
 
-    def resume_prepared(self, prepared, *, max_new_tokens=64, cancel_event=None, commit=True):
+    def resume_prepared(self, prepared, *, max_new_tokens=_DEFAULT_RESPONSE_BUDGET, cancel_event=None, commit=True):
         """Final Turn+VAD release. Same active lease only; no prefill or verification."""
         handle=VerificationStream()
         handle._iterator=self._resume_prepared(handle,prepared,max_new_tokens,cancel_event,commit)
         return handle
 
-    def _resume_prepared(self,handle,prepared,max_new_tokens,cancel_event,commit):
-        if not isinstance(prepared,PreparedCandidate) or prepared.owner is not self:
+    def _resume_prepared(self,handle,prepared,max_new_tokens,cancel_event,commit,sampling=None):
+        expected = PredGenPrepared if sampling is not None else PreparedCandidate
+        if not isinstance(prepared, expected) or prepared.owner is not self:
             raise ValueError("foreign prepared state")
-        self._validate(prepared.text,1.,1.,1,max_new_tokens)
+        if sampling is None:
+            self._validate(prepared.text, 1., 1., 1, max_new_tokens)
         with self._lock:
             if (self._runtime is None or prepared.state.lease!=self._runtime.active_lease()
                     or (prepared.session and prepared.session._version!=prepared.version)):
@@ -468,7 +634,8 @@ class EdgeLLM:
             if cancel_event is not None and cancel_event.is_set():raise RuntimeError("Resume cancelled")
             results=[];errors=[];done=threading.Event();delivered=False;eos=False
             def run():
-                try:results.append(self._runtime.resume_prepared(prepared.state,max_new_tokens,channel))
+                try:results.append(self._runtime.resume_prepared(
+                    prepared.state, max_new_tokens, channel, *(sampling or (1., 1., 1))))
                 except BaseException as exc:errors.append(exc)
                 finally:done.set()
             worker=threading.Thread(target=run,name="qwen-resume");worker.start()
@@ -494,12 +661,12 @@ class EdgeLLM:
                     if successful and eos and commit and session is not None:
                         session._turns=list(prepared.turns)+[(prepared.text,result.output_text)];session._version+=1
                     candidate=None
-                    if successful:candidate=CandidateDraft(self,session,session._version if session else 0,
-                        tuple(result.output_ids[:8]),"")
-                    handle.result=VerifiedDraft(result,candidate)
+                    if successful and sampling is None:candidate=CandidateDraft(self,session,session._version if session else 0,
+                        tuple(result.output_ids[:MAX_DRAFT_TOKENS]),"")
+                    handle.result = result if sampling is not None else VerifiedDraft(result,candidate)
             if errors:raise errors[0]
 
-    def stream_verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=64,
+    def stream_verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=_DEFAULT_RESPONSE_BUDGET,
                             history=None, cancel_event=None, commit=True):
         """Stream accepted prefix first, then genuine native AR deltas.
 
@@ -523,7 +690,7 @@ class EdgeLLM:
                 temperature=1., top_p=1., top_k=1)
             if session is not candidate.session or (session is not None and session._version != candidate.version):
                 raise ValueError("candidate belongs to another or changed session")
-            if not 1 <= len(candidate.ids) <= min(8, max_new_tokens):
+            if not 1 <= len(candidate.ids) <= min(MAX_DRAFT_TOKENS, max_new_tokens):
                 raise ValueError("candidate exceeds draft/output budget")
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Verification cancelled")
@@ -573,7 +740,7 @@ class EdgeLLM:
                     if (delivered_terminal and not errors and not result.cancelled and
                             not (cancel_event is not None and cancel_event.is_set())):
                         next_candidate = CandidateDraft(self,session,session._version if session else 0,
-                            tuple(result.output_ids[:8]),"")
+                            tuple(result.output_ids[:MAX_DRAFT_TOKENS]),"")
                     handle.result = VerifiedDraft(result,next_candidate)
             if errors:
                 raise errors[0]

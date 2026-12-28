@@ -153,16 +153,28 @@ public:
         catch (...) { mRuntime->invalidateActiveCache(); throw; }
     }
 
+    LLMInferenceRuntime::DraftVerificationResult verifyDraftOnly(LLMGenerationRequest const& request,
+        std::vector<int32_t> const& ids, int32_t acceptTopK)
+    {
+        try { return mRuntime->verifyDraftOnly(request, ids, acceptTopK, mStream.get()); }
+        catch (...) { mRuntime->invalidateActiveCache(); throw; }
+    }
+
     LLMInferenceRuntime::DraftVerificationResult prepareCandidate(LLMGenerationRequest const& request,
-        std::vector<int32_t> const& ids,int32_t topK)
+        std::vector<int32_t> const& ids, int32_t topK)
     {
         try { return mRuntime->prepareCandidate(request,ids,topK,mStream.get()); }
         catch (...) { mRuntime->invalidateActiveCache(); throw; }
     }
-    LLMInferenceRuntime::DraftVerificationResult resumePrepared(LLMInferenceRuntime::DraftVerificationResult const& state,
-        int32_t budget,std::shared_ptr<StreamChannel> const& channel)
+    LLMInferenceRuntime::PreparedTokenOutput outputPreparedTokens(
+        LLMInferenceRuntime::DraftVerificationResult& state, int32_t count)
     {
-        try { return mRuntime->resumePrepared(state,budget,channel,mStream.get()); }
+        return mRuntime->outputPreparedTokens(state, count);
+    }
+    LLMInferenceRuntime::DraftVerificationResult resumePrepared(LLMInferenceRuntime::DraftVerificationResult const& state,
+        int32_t budget,std::shared_ptr<StreamChannel> const& channel, float temperature, float topP, int64_t topK)
+    {
+        try { return mRuntime->resumePrepared(state,budget,channel,mStream.get(),temperature,topP,topK); }
         catch (...) { mRuntime->invalidateActiveCache(); throw; }
     }
     uint64_t activeLease() const { return mRuntime->activeLease(); }
@@ -259,12 +271,20 @@ PYBIND11_MODULE(_qwen_runtime, m)
         .def_readonly("rollback_prefix_tokens", &LLMInferenceRuntime::ChoiceScores::rollbackPrefixTokens)
         .def_readonly("synchronized_seconds", &LLMInferenceRuntime::ChoiceScores::synchronizedSeconds);
 
+    py::class_<LLMInferenceRuntime::PreparedTokenOutput>(m, "PreparedTokenOutput")
+        .def_readonly("token_ids", &LLMInferenceRuntime::PreparedTokenOutput::tokenIds)
+        .def_readonly("text", &LLMInferenceRuntime::PreparedTokenOutput::text)
+        .def_readonly("emitted_tokens", &LLMInferenceRuntime::PreparedTokenOutput::emittedTokens)
+        .def_readonly("remaining_tokens", &LLMInferenceRuntime::PreparedTokenOutput::remainingTokens)
+        .def_readonly("reached_eos", &LLMInferenceRuntime::PreparedTokenOutput::reachedEos);
+
     py::class_<LLMInferenceRuntime::DraftVerificationResult>(m, "DraftVerificationResult")
         .def_readonly("paused", &LLMInferenceRuntime::DraftVerificationResult::paused)
         .def_readonly("lease", &LLMInferenceRuntime::DraftVerificationResult::lease)
         .def_readonly("reused_input_tokens", &LLMInferenceRuntime::DraftVerificationResult::reusedInputTokens)
         .def_readonly("computed_input_tokens", &LLMInferenceRuntime::DraftVerificationResult::computedInputTokens)
         .def_readonly("verified_positions", &LLMInferenceRuntime::DraftVerificationResult::verifiedPositions)
+        .def_readonly("rejected_index", &LLMInferenceRuntime::DraftVerificationResult::rejectedIndex)
         .def_readonly("verification_seconds", &LLMInferenceRuntime::DraftVerificationResult::verificationSeconds)
         .def_readonly("continuation_seconds", &LLMInferenceRuntime::DraftVerificationResult::continuationSeconds)
         .def_readonly("cancelled", &LLMInferenceRuntime::DraftVerificationResult::cancelled)
@@ -278,7 +298,9 @@ PYBIND11_MODULE(_qwen_runtime, m)
         .def_readonly("prompt_tokens", &LLMInferenceRuntime::DraftVerificationResult::promptTokens)
         .def_readonly("written_kv", &LLMInferenceRuntime::DraftVerificationResult::writtenKV)
         .def_readonly("vocab_size", &LLMInferenceRuntime::DraftVerificationResult::vocabSize)
-        .def_readonly("eos_id", &LLMInferenceRuntime::DraftVerificationResult::eosId);
+        .def_readonly("eos_id", &LLMInferenceRuntime::DraftVerificationResult::eosId)
+        .def_readwrite("output_tokens_emitted", &LLMInferenceRuntime::DraftVerificationResult::outputTokensEmitted)
+        .def_readwrite("pending_output_bytes", &LLMInferenceRuntime::DraftVerificationResult::pendingOutputBytes);
 
     // ========================================================================
     // Profiling
@@ -475,9 +497,15 @@ PYBIND11_MODULE(_qwen_runtime, m)
             py::arg("accept_top_k") = 3, py::arg("diagnostic_forced_prefix") = std::vector<int32_t>{},
             py::arg("diagnostic_sequential") = false, py::arg("stream_output") = false,
             py::call_guard<py::gil_scoped_release>())
+        .def("verify_draft_only", &PyLLMRuntime::verifyDraftOnly, py::arg("request"),
+            py::arg("candidate_ids"), py::arg("accept_top_k") = 3,
+            py::call_guard<py::gil_scoped_release>())
         .def("prepare_candidate", &PyLLMRuntime::prepareCandidate,py::arg("request"),py::arg("ids"),
             py::arg("accept_top_k")=3,py::call_guard<py::gil_scoped_release>())
+        .def("output_prepared_tokens", &PyLLMRuntime::outputPreparedTokens, py::arg("state"), py::arg("count"),
+            py::call_guard<py::gil_scoped_release>(), "Consume a prepared token slice without model inference")
         .def("resume_prepared", &PyLLMRuntime::resumePrepared,py::arg("state"),py::arg("budget"),py::arg("channel"),
+            py::arg("temperature")=1.0f, py::arg("top_p")=1.0f, py::arg("top_k")=1,
             py::call_guard<py::gil_scoped_release>())
         .def("active_lease", &PyLLMRuntime::activeLease)
         .def("discard_prepared", &PyLLMRuntime::discardPrepared)

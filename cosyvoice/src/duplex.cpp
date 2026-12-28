@@ -7,7 +7,12 @@ int main(int argc,char**argv){signal(SIGPIPE,SIG_IGN);int fd=dup(1);dup2(2,1);tr
  require(argc==3,"Usage: duplex CONFIG REPO_ROOT");NativeConfig cfg(argv[1],argv[2]);
  require(dlopen(cfg.plugin().c_str(),RTLD_NOW|RTLD_GLOBAL|RTLD_DEEPBIND),"Edge plugin");
  BistreamSession s(cfg);size_t engineLoads=1;uint64_t generation=0;auto emit=[&](J j){j["generation"]=generation;j["pid"]=getpid();j["engine_loads"]=engineLoads;j["context_creates"]=engineLoads;auto l=j.dump()+"\n";require(write(fd,l.data(),l.size())==ssize_t(l.size()),"LLM output pipe");};
- s.sink=[&](const J&j){if(j.at("type")=="speech_token")emit(j);};s.reset();s.forward();
+ s.sink=[&](const J&j){
+  const auto type=j.at("type").get<std::string>();
+  // Speech tokens are forwarded to the acoustic owner.  Coordination events
+  // are forwarded to the protocol owner as well; they are not model tokens.
+  if(type=="speech_token"||type=="need_more_text")emit(j);
+ };s.reset();s.forward();
  Mapped voice(cfg.file("voice_bin"),cfg.file("voice_json"));
  auto pt=voice.vec<int>("prompt_text"),ps=voice.vec<int>("prompt_tokens");emit({{"type","global_ready"},{"engine_loads",1},{"warmups",1}});
  std::mutex mu;std::condition_variable cv;std::deque<J> queue;bool eof=false;bool inputFailed=false;

@@ -2,10 +2,16 @@
 import sys,json,time,threading
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from edge_llm import EdgeLLM
+import os
+# Short reference budgets exercise explicit backwards compatibility, not the new default.
+os.environ.setdefault('QWEN_MAX_DRAFT_TOKENS', '8')
+from edge_llm import EdgeLLM, MAX_DRAFT_TOKENS
 root=Path(__file__).resolve().parents[1]
 records=[]
-with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
+# These historical reference fixtures intentionally use small output budgets.
+assert MAX_DRAFT_TOKENS == 8, 'run this compatibility fixture with QWEN_MAX_DRAFT_TOKENS=8'
+engine = Path(os.environ.get('EDGELLM_MODEL_DIR', root/'build/predgen100/engine-sm89'))
+with EdgeLLM(engine,history=False) as m:
     for k in (3,5):
         candidate=m.draft('你今天')
         expected=m.verify_draft('你今天的直播',candidate,accept_top_k=k,commit=False)
@@ -27,7 +33,7 @@ with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
     # Find a real greedy draft ending in an incomplete UTF8 byte piece; then
     # verify the same prompt so the boundary is genuinely accepted, not mocked.
     from tokenizers import Tokenizer
-    tok=Tokenizer.from_file(str(root/'build/predgen/engine-sm89/tokenizer.json'))
+    tok=Tokenizer.from_file(str(engine/'tokenizer.json'))
     bs=list(range(33,127))+list(range(161,173))+list(range(174,256));cs=bs[:];extra=0
     for b in range(256):
         if b not in bs:bs.append(b);cs.append(256+extra);extra+=1
@@ -93,5 +99,5 @@ with EdgeLLM(root/'build/predgen/engine-sm89',history=False) as m:
     next(stream);cancelled.set();list(stream)
     assert not s._turns
     assert '391' in m.generate('请计算17乘以23，只回答最终的阿拉伯数字。',top_k=1,max_new_tokens=32)
-(root/'build/predgen/stream-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
+(root/'build/predgen100/stream-correctness.json').write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
 print(json.dumps(records,ensure_ascii=False),flush=True)

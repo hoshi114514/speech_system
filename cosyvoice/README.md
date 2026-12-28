@@ -129,7 +129,9 @@ TTS_URI=ws://127.0.0.1:8771/tts "$PYTHON" "$COMPONENT/tools/test_protocol.py"
 
 算法：参考文本每组最多5个，参考语音按累计比例 `floor(text_end * speech_length / text_length)` 分配，所有参考 token 保序且只输入一次。当前15文本/87语音为5/29、5/29、5/29；预填全部参考后，新内容仍按5/15，nextFill从15开始。参考语音非空但参考文字为空时明确报错。空参考仅用于无条件输入/预热。采样seed暂保持12345；自适应排列在个别句子/seed下曾出现起始笑声，不承诺任意参考音质。
 
-修复文本缓冲消费：每次FILL后持续处理缓冲中全部完整5-token组，不依赖下一条网络消息推动；不足5个时才等待，text_end处理余量。相同文本ID在整段/5个一组/逐token输入时已做forward及输出ID一致性验证（不等于任意字符串分块的tokenizer结果一致）。其余保持同 KV text/token 双流、4步cosine、首15+3/后25+3、完整参考与历史Mel cond、HiFT cache及取消复用。变更后已重编译并通过check_live文本/token/取消复用；无需重建engine。
+`need_more_text` 是边沿事件：LLM 的文本缓存不足一个完整 5-token group、无法越过 FILL 边界时发出一次；补充文本后等待状态解除，下一次再次耗尽才会重新发出。事件包含 `cached_text_tokens`、`required_text_tokens`、`next_fill` 和 `reason`。`first_chunk_started` 在首个声学 chunk 真正进入 Flow/HiFT 推理前发出一次（warmup 不发），先于对应 `audio` 元数据；它包含 `index`、`token_start`、`new_tokens` 和 `lookahead`。上层 Qwen 调度器可以在 `first_chunk_started` 到达后暂停/让出 LLM GPU 推理，在收到 `need_more_text` 后继续生成文本；这两个事件不改变 PCM 序列，也不需要客户端回 ACK。
+
+修复文本缓冲消费：每次 FILL 后持续处理缓冲中全部完整 5-token 组，不依赖下一条网络消息推动；不足 5 个时才等待，text_end 处理余量。相同文本 ID 在整段/5 个一组/逐 token 输入时已做 forward 及输出 ID 一致性验证（不等于任意字符串分块的 tokenizer 结果一致）。新增 `need_more_text` / `first_chunk_started` 协调事件，仍保持同 KV text/token 双流、4 步 cosine、首 20+3/后 25+3、完整参考与历史 Mel cond、HiFT cache 及取消复用。变更后已重编译并通过 check_live 文本/token/取消复用；无需重建 engine。
 
 ## 5. 离线导出与同步边界
 

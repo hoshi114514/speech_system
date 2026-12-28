@@ -12,6 +12,8 @@ from pathlib import Path
 import sys
 import sysconfig
 import threading
+import time
+from types import SimpleNamespace
 
 
 class PCMFrames:
@@ -52,8 +54,9 @@ def native_frontend(models=None, binding_dir=None, threads=1):
 
 
 class Drafts:
-    def __init__(self, model, on_event=lambda event: None):
+    def __init__(self, model, on_event=lambda event: None, prepare_tokens=15):
         self.model = model
+        self.prepare_tokens = prepare_tokens
         self.on_event = on_event
         self.session = model.new_session()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='frontend-qwen')
@@ -97,9 +100,9 @@ class Drafts:
                 self.on_event({'event': 'prepare_started', 'utterance': uid,
                                'version': key[1], 'text': text,
                                'has_candidate': candidate is not None})
-                prepared = self.model.prepare_candidate(
-                    text, candidate, history=self.session, max_draft_tokens=8,
-                    accept_top_k=3, cancel_event=stop)
+                prepared = self.model.prepare(
+                    text, history=self.session, max_draft_tokens=self.prepare_tokens,
+                    temperature=0.7, top_p=0.9, top_k=50, cancel_event=stop)
                 self.on_event({'event': 'prepare_finished', 'utterance': uid,
                                'version': key[1], 'text': text})
                 with self.lock:
@@ -117,16 +120,22 @@ class Drafts:
         with self.lock:
             prepared = self.prepared
             valid = self.eligible and self.turn == key[0] and self.error is None
-        return bool(valid and prepared is not None and
-                    self.model.prepared_matches(prepared, prepared.text, history=self.session))
+        return bool(valid and prepared is not None)
+
+    def prefix(self, key, count):
+        with self.lock:
+            prepared = self.prepared
+        if not self.require_candidate(key):
+            raise RuntimeError('Prepared candidate missing/stale')
+        return self.model.output_token(prepared, count)
 
     def resume(self, key, stop):
         if not self.require_candidate(key):
             raise RuntimeError('Prepared candidate missing/stale')
         with self.lock:
             prepared = self.prepared
-        stream = self.model.resume_prepared(prepared, commit=True,
-                                            cancel_event=stop, max_new_tokens=64)
+        stream = self.model.finalize(prepared, commit=True, cancel_event=stop,
+                                     max_new_tokens=256)
         terminal = False
         try:
             for chunk in stream:

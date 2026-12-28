@@ -146,17 +146,34 @@ public:
         uint64_t lease{0};
         int32_t bonusId{0};
         int32_t reusedInputTokens{0}, computedInputTokens{0}, verifiedPositions{0};
+        int32_t rejectedIndex{-1};
         int32_t promptTokens{0}, writtenKV{0}, vocabSize{0}, eosId{0};
+        int32_t outputTokensEmitted{0};
+        std::string pendingOutputBytes;
     };
+    struct PreparedTokenOutput
+    {
+        std::vector<int32_t> tokenIds;
+        std::string text;
+        int32_t emittedTokens{0}, remainingTokens{0};
+        bool reachedEos{false};
+    };
+    // Emit a bounded prepared-token slice without touching GPU/KV or sampling.
+    PreparedTokenOutput outputPreparedTokens(DraftVerificationResult&, int32_t maxTokens);
     // Experimental batch-one text-only greedy continuation. Raw logits are diagnostic.
     DraftVerificationResult verifyDraft(LLMGenerationRequest const& request,
         std::vector<int32_t> const& candidates, int32_t acceptTopK, cudaStream_t stream,
         std::vector<int32_t> const& forcedPrefix = {}, bool diagnosticSequential = false,
-        bool streamOutput = false, bool pauseAtBudget = false);
+        bool streamOutput = false, bool pauseAtBudget = false, bool validationOnly = false);
+    // Validation-only PredGen path. It verifies externally supplied IDs, publishes the
+    // accepted-prefix KV lease, and never samples a bonus/continuation token.
+    DraftVerificationResult verifyDraftOnly(LLMGenerationRequest const& request,
+        std::vector<int32_t> const& candidates, int32_t acceptTopK, cudaStream_t stream);
     DraftVerificationResult prepareCandidate(LLMGenerationRequest const&, std::vector<int32_t> const&,
         int32_t acceptTopK, cudaStream_t);
     DraftVerificationResult resumePrepared(DraftVerificationResult const&, int32_t maxTokens,
-        std::shared_ptr<StreamChannel> const&, cudaStream_t);
+        std::shared_ptr<StreamChannel> const&, cudaStream_t, float temperature = 1.0f,
+        float topP = 1.0f, int64_t topK = 1);
     uint64_t activeLease() const { return mActiveLease; }
     void discardPrepared() { invalidateActiveCache(); }
 

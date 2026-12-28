@@ -3,13 +3,13 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 18018,
-      "sha256": "2028ab90c24e4d6b5448ecc07518794b739e68bba5f15852b1c6d13d1e27a7f8"
+      "bytes": 21299,
+      "sha256": "7ab69011f8e0f34e1e249ba8b290abb668b34f1bc19c9ea86bb5e925e0824dae"
     },
     {
       "path": "build_engine.sh",
-      "bytes": 4742,
-      "sha256": "3c781e034e959cb57e6c5471ccfdb3a47113004529de62165309f04888b7877a"
+      "bytes": 5046,
+      "sha256": "b018978e58b10709eafeb9245834ec9694ca1757587eb2fb9d706f7d026ab84f"
     },
     {
       "path": "build_runtime.sh",
@@ -18,8 +18,8 @@
     },
     {
       "path": "edge_llm.py",
-      "bytes": 33358,
-      "sha256": "0d637d2f012990e972937fee9c926025db9ad5e0f2b5495c65ccb039208fe562"
+      "bytes": 42112,
+      "sha256": "d040d078b3467fba9e4d424855a14eb97045333e37cc4645fa231d70d9a64dda"
     },
     {
       "path": "env.sh",
@@ -73,8 +73,8 @@
     },
     {
       "path": "runtime/include/runtime/llmInferenceRuntime.h",
-      "bytes": 20029,
-      "sha256": "5f5a8fe94d01315093d9a430854cf08c6a2e32e5e5d84fa517dc88fc9d24d4d6"
+      "bytes": 20948,
+      "sha256": "ac68fccf3b9943bcd4d326292b39c5d185c84808443f08d79a84c2a4d3fb1550"
     },
     {
       "path": "runtime/include/runtime/llmRuntimeUtils.h",
@@ -93,8 +93,8 @@
     },
     {
       "path": "runtime/src/qwenBinding.cpp",
-      "bytes": 26068,
-      "sha256": "76dcc5480d98e14b07fad01bb7ae559eb2e717ccf5d30136e2ab24c8381bc21c"
+      "bytes": 28076,
+      "sha256": "cf5632ce609535a2d9b0b83a6854569a35cb54fb9477eb112c7e01b32d686635"
     },
     {
       "path": "runtime/src/runtime/decoding/vanillaDecoder.cpp",
@@ -113,8 +113,8 @@
     },
     {
       "path": "runtime/src/runtime/predgenVerification.cpp",
-      "bytes": 25625,
-      "sha256": "ed32c379d45527d0fbdf8475b864f2d337a6f2e832feb5ca9608494c01035853"
+      "bytes": 32403,
+      "sha256": "84d7da9cd0ea21beefeeaba2070afca844f181e31529ec6101d5946d69a58695"
     },
     {
       "path": "runtime/src/runtime/preprocess/embeddingPreprocessor.cpp",
@@ -138,8 +138,8 @@
     },
     {
       "path": "tools/prepare_predgen_engine.py",
-      "bytes": 7107,
-      "sha256": "171a4d35a9d0d773dc684b4fcd6de62205b367c297a8134b97329cfc9714cac0"
+      "bytes": 7484,
+      "sha256": "391647c4c31ce67bf7467c7384acb5e8147162cff2f5820a7cfc0a9412b8485f"
     },
     {
       "path": "tools/reproduce_intro_token.py",
@@ -173,13 +173,13 @@
     },
     {
       "path": "tools/test_predgen_native.py",
-      "bytes": 6688,
-      "sha256": "e1bc61ce4f973feae5b78b5dbca0348499e5ba711d510b2e8342ee97b2d24aaf"
+      "bytes": 7069,
+      "sha256": "fc166f4059aa4d5befebfdcc1574b7a40b8560dc3aaf0b3f40a4d316fb37510a"
     },
     {
       "path": "tools/test_predgen_prefix.py",
-      "bytes": 5814,
-      "sha256": "982738b835333526f0bf3922b73726d0a33d55368b1feb20aeecdf8408e05448"
+      "bytes": 6234,
+      "sha256": "df0401b4c38d22fe8794a2941e62c54587d18d0891e3a8e42717d71ddac6e866"
     },
     {
       "path": "tools/test_predgen_prepare.py",
@@ -188,13 +188,18 @@
     },
     {
       "path": "tools/test_predgen_prepare_resume.py",
-      "bytes": 7696,
-      "sha256": "b78f01d910bb7f5625c5d66cd56345ea74cee22d5ff8a79909f92376614c73c3"
+      "bytes": 8101,
+      "sha256": "fd8ae19c4dcac516617a3515c23cfa5a12e9a3657b101de274e8b212fdf5dd47"
     },
     {
       "path": "tools/test_predgen_stream.py",
-      "bytes": 5963,
-      "sha256": "cf853b2bdfb4c74c082708b8a60a907592eaf49b76b80e6bffdb37c22d2d2524"
+      "bytes": 6344,
+      "sha256": "673625978c6854d773fed18202bd16700678a2b3f39addbe3335cd5f4aa56e9c"
+    },
+    {
+      "path": "tools/test_predgen_three_api.py",
+      "bytes": 6981,
+      "sha256": "e64e74f68f4fbd88b736419f156e8820eda8d1abe73a5af5213126d444b5f9d1"
     },
     {
       "path": "tools/test_tone_branch.py",

@@ -78,8 +78,8 @@ def patch_builder(source, max_positions):
 
 
 def prepare(source, destination, sdk_source, builder_output, max_candidates):
-    if max_candidates not in (8, 16):
-        raise ValueError('max_candidates must be 8 or 16')
+    if type(max_candidates) is not int or not 1 <= max_candidates <= 100:
+        raise ValueError('max_candidates must be in [1, 100]')
     source, destination = source.resolve(), destination.resolve()
     if destination.exists() or builder_output.exists():
         raise ValueError('Refusing existing graph directory or builder source')
@@ -96,7 +96,7 @@ def prepare(source, destination, sdk_source, builder_output, max_candidates):
     destination.mkdir()
     for asset in source.iterdir():
         if (asset.is_file() and asset.name not in ('model.onnx', 'config.json', 'onnx_config.json', 'llm.engine')
-                and '.backup.' not in asset.name):
+                and asset.name != 'predgen_build_manifest.json' and '.backup.' not in asset.name):
             os.link(asset, destination / asset.name)
     shutil.copy2(source / 'onnx_config.json', destination / 'config.json')
     shutil.copy2(source / 'onnx_config.json', destination / 'onnx_config.json')
@@ -105,7 +105,7 @@ def prepare(source, destination, sdk_source, builder_output, max_candidates):
     onnx.checker.check_model(str(destination / 'model.onnx'))
     builder_output.write_text(builder)
     manifest = {
-        'status': 'engine-build-preparation-only; runtime integration pending',
+        'status': 'verification graph and builder prepared',
         'source': str(source), 'source_onnx_sha256': sha256(source / 'model.onnx'),
         'staged_onnx_sha256': sha256(destination / 'model.onnx'),
         'sdk_builder_sha256': sha256(sdk_source),
@@ -120,13 +120,20 @@ def prepare(source, destination, sdk_source, builder_output, max_candidates):
     print(json.dumps(manifest, indent=2))
 
 
+def candidate_count(value):
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 100:
+        raise argparse.ArgumentTypeError('expected a decimal candidate count in [1, 100]')
+    return int(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--destination', type=Path, required=True)
     parser.add_argument('--sdk-builder-source', type=Path, required=True)
     parser.add_argument('--builder-output', type=Path, required=True)
-    parser.add_argument('--max-candidates', type=int, choices=(8, 16), default=8)
+    parser.add_argument('--max-candidates', type=candidate_count, metavar='1..100',
+                        default=os.environ.get('QWEN_MAX_DRAFT_TOKENS', '100'))
     args = parser.parse_args()
     prepare(args.source, args.destination, args.sdk_builder_source, args.builder_output, args.max_candidates)
 

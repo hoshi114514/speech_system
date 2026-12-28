@@ -101,10 +101,29 @@ public:
             if(force)nextFill+=16;
             if(!final&&id==FILL)nextFill=history.size()+16;
             history.push_back(id);event("selection",{{"id",id},{"forced_fill",force},{"next_fill",nextFill}});
-            if(id>=6561){if(!final&&id==FILL){waiting=true;event("wait_fill");return;}if(final&&id==EOS){done=true;event("eos");return;}throw std::runtime_error("Unexpected special token "+std::to_string(id));}
+            if(id>=6561){
+                if(!final&&id==FILL){
+                    if(textCache.size()<5)needMoreText("fill_text_buffer");
+                    else waiting=false;
+                    return;
+                }
+                if(final&&id==EOS){done=true;event("eos");return;}
+                throw std::runtime_error("Unexpected special token "+std::to_string(id));
+            }
             require(id>=0,"Negative speech ID");event("speech_token",{{"id",id},{"before_text_end",!ended}});pending={{'s',id}};
         }
         if(cancelled&&!done){done=true;event("cancelled");}
+    }
+    void needMoreText(const char* reason) {
+        // Emit an edge-triggered request.  A producer may send one character or
+        // token at a time, so do not turn every partial update into an event.
+        if(!waiting){
+            event("need_more_text",{{"cached_text_tokens",textCache.size()},
+                                      {"required_text_tokens",5},
+                                      {"next_fill",nextFill},
+                                      {"reason",reason}});
+        }
+        waiting=true;
     }
     void pushTokens(const std::vector<int>&ids){ensureOpen();if(ids.empty())return;for(int id:ids)require(id>=0&&id<151643,"Text ID out of base vocabulary (special/control IDs forbidden)");
         textCache.insert(textCache.end(),ids.begin(),ids.end());event("text_ids",{{"ids",ids}});
@@ -114,7 +133,7 @@ public:
         // groups now: FILL waits for text, not for another pushTokens() call.
         while(!done&&!cancelled){
             if((!history.empty()&&history.back()==FILL)||(history.empty()&&(pending.empty()||pending.size()==1||position==0))){
-                if(textCache.size()<5){waiting=true;return;}
+                if(textCache.size()<5){needMoreText(history.empty()?"initial_text_buffer":"fill_text_buffer");return;}
                 if(!history.empty()&&history.back()==FILL)pending.clear();
                 appendText(5);
             }

@@ -3,7 +3,7 @@
 struct Streaming {
  static constexpr int FIRST_TOKENS=20, NEXT_TOKENS=25, LOOKAHEAD=3;
  fs::path out;Mapped aux,voice;cudaStream_t stream{};Engine encoder,estimator,hift;Buffer mel,originalNoise;
- std::vector<int> prompt,history,pending;std::vector<float> historicalMel;std::vector<float> cacheMel,cacheSource,cacheSpeech;size_t offset=0,samples=0,index=0;std::ofstream joined, timing; bool firstTrace=true,warming=false; J flowSteps; uint64_t generation=0;
+ std::vector<int> prompt,history,pending;std::vector<float> historicalMel;std::vector<float> cacheMel,cacheSource,cacheSpeech;size_t offset=0,samples=0,index=0;std::ofstream joined, timing; bool firstTrace=true,warming=false,firstChunkStarted=false; J flowSteps; uint64_t generation=0;
  Streaming(const fs::path&o,const NativeConfig& cfg):out(o),aux(cfg.file("aux_bin"),cfg.file("aux_json")),voice(cfg.file("voice_bin"),cfg.file("voice_json")),encoder(cfg.file("flow_encoder")),estimator(cfg.file("flow_estimator")),hift(cfg.file("hift_engine")){
   fs::create_directories(out);ck(cudaStreamCreate(&stream));prompt=voice.vec<int>("prompt_tokens");joined.open(out/"all.f32",std::ios::binary);timing.open(out/"timing.json");timing<<"[";
  }
@@ -118,8 +118,20 @@ struct Streaming {
  }
  static float randomAt(uint64_t index){auto mix=[](uint64_t x){x+=0x9e3779b97f4a7c15ULL;x=(x^(x>>30))*0xbf58476d1ce4e5b9ULL;x=(x^(x>>27))*0x94d049bb133111ebULL;return x^(x>>31);};double u=(double(mix(index*2)>>11)+0.5)/9007199254740992.;double v=(double(mix(index*2+1)>>11)+0.5)/9007199254740992.;return float(std::sqrt(-2*std::log(u))*std::cos(2*M_PI*v));}
  void chunk(int count,bool final){
-  auto begun=std::chrono::steady_clock::now();int h=history.size();std::vector<int> window=history;window.insert(window.end(),pending.begin(),pending.begin()+std::min(int(pending.size()),count+LOOKAHEAD));
-  int start=int(offset)-h;auto fresh=synth(window,start,h,count);// Append ONLY newly emitted Flow Mel before any HiFT overlap assembly.
+  auto begun=std::chrono::steady_clock::now();
+  int h=history.size();
+  std::vector<int> window=history;
+  window.insert(window.end(),pending.begin(),pending.begin()+std::min(int(pending.size()),count+LOOKAHEAD));
+  int start=int(offset)-h;
+  if(!warming&&offset==0&&!firstChunkStarted){
+   firstChunkStarted=true;
+   J event={{"generation",generation},{"type","first_chunk_started"},{"index",index},
+            {"token_start",offset},{"new_tokens",count},{"lookahead",window.size()-h-count},
+            {"reason","first_acoustic_chunk"}};
+   auto line=event.dump()+"\n";
+   require(write(3,line.data(),line.size())==ssize_t(line.size()),"First-chunk event write failed");
+  }
+  auto fresh=synth(window,start,h,count);// Append ONLY newly emitted Flow Mel before any HiFT overlap assembly.
   int keep=std::min(25,h+count),oldFrames=2*h,newFrames=2*count,totalFrames=oldFrames+newFrames;
   std::vector<float> nextHistory(80*2*keep);
   for(int c=0;c<80;c++)for(int j=0;j<2*keep;j++){int k=totalFrames-2*keep+j;nextHistory[c*2*keep+j]=k<oldFrames?historicalMel[c*oldFrames+k]:fresh[c*newFrames+k-oldFrames];}
@@ -140,7 +152,7 @@ struct Streaming {
   if(!firstTrace)timing<<",";firstTrace=false;timing<<row.dump();timing.flush();auto line=row.dump()+"\n";if(!warming)require(write(3,line.data(),line.size())==ssize_t(line.size()),"Acoustic event write failed");samples+=wave.size();offset+=count;index++;
   history.insert(history.end(),pending.begin(),pending.begin()+count);if(history.size()>25)history.erase(history.begin(),history.end()-25);pending.erase(pending.begin(),pending.begin()+count);
  }
- void reset(const fs::path& directory,uint64_t g){joined.close();timing.close();out=directory;fs::create_directories(out);generation=g;pending.clear();history.clear();historicalMel.clear();cacheMel.clear();cacheSource.clear();cacheSpeech.clear();offset=samples=index=0;firstTrace=true;joined.open(out/"all.f32",std::ios::binary|std::ios::trunc);timing.open(out/"timing.json",std::ios::trunc);timing<<"[";}
+ void reset(const fs::path& directory,uint64_t g){joined.close();timing.close();out=directory;fs::create_directories(out);generation=g;pending.clear();history.clear();historicalMel.clear();cacheMel.clear();cacheSource.clear();cacheSpeech.clear();offset=samples=index=0;firstTrace=true;firstChunkStarted=false;joined.open(out/"all.f32",std::ios::binary|std::ios::trunc);timing.open(out/"timing.json",std::ios::trunc);timing<<"[";}
  void warmup(){warming=true;auto original=out;out=original/"warmup";fs::create_directories(out);pending.assign(FIRST_TOKENS+LOOKAHEAD,0);chunk(FIRST_TOKENS,false);pending.assign(NEXT_TOKENS+LOOKAHEAD,0);chunk(NEXT_TOKENS,false);pending.clear();history.clear();historicalMel.clear();cacheMel.clear();cacheSource.clear();cacheSpeech.clear();offset=samples=index=0;firstTrace=true;out=original;joined.close();timing.close();joined.open(out/"all.f32",std::ios::binary|std::ios::trunc);timing.open(out/"timing.json",std::ios::trunc);timing<<"[";warming=false;}
  void append(const std::vector<int>&v){for(int id:v){require(id>=0&&id<6561,"Invalid speech token");pending.push_back(id);if(offset==0&&pending.size()>=FIRST_TOKENS+LOOKAHEAD)chunk(FIRST_TOKENS,false);else if(offset>0&&pending.size()>=NEXT_TOKENS+LOOKAHEAD)chunk(NEXT_TOKENS,false);}}
  void finish(){while(pending.size()>25)chunk(25,false);if(!pending.empty())chunk(pending.size(),true);else if(!cacheSpeech.empty()){raw(out/"flush.f32",cacheSpeech);wav(out/("chunk_"+std::to_string(index)+".wav"),cacheSpeech);raw(out/("chunk_"+std::to_string(index)+".f32"),cacheSpeech);joined.write((char*)cacheSpeech.data(),cacheSpeech.size()*4);J row={{"type","pcm_chunk"},{"generation",generation},{"index",index},{"sample_start",samples},{"samples",cacheSpeech.size()},{"final",true}};auto line=row.dump()+"\n";if(!warming)require(write(3,line.data(),line.size())==ssize_t(line.size()),"flush event");index++;samples+=cacheSpeech.size();}require(samples==offset*960,"Final sample count mismatch");joined.close();timing<<"]";timing.close();std::ifstream f(out/"all.f32",std::ios::binary);std::ofstream wf(out/"all.wav",std::ios::binary);auto u16=[&](uint16_t x){wf.put(x&255);wf.put(x>>8);};auto u32=[&](uint32_t x){u16(x&65535);u16(x>>16);};require(samples<(UINT32_MAX-36)/2,"WAV length limit exceeded");wf.write("RIFF",4);u32(36+samples*2);wf.write("WAVEfmt ",8);u32(16);u16(1);u16(1);u32(24000);u32(48000);u16(2);u16(16);wf.write("data",4);u32(samples*2);float value;while(f.read((char*)&value,4))u16(int16_t(std::lrint(std::clamp(value,-1.f,1.f)*32767)));require(bool(wf),"Combined WAV write failed");std::ofstream(out/"complete.json")<<J({{"tokens",offset},{"samples",samples},{"sample_rate",24000},{"complete",true}}).dump(2);}

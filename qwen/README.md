@@ -6,9 +6,47 @@
 
 ## 实验性 PredGen 线性草稿验证（独立 engine）
 
+### 严格三函数 API 与可配置候选上限
+
+在导入 `edge_llm` 前设置 `QWEN_MAX_DRAFT_TOKENS`，默认 **100**，只接受十进制整数 1–100。`prepare`、`draft`、`prepare_candidate` 可用 `max_draft_tokens` 进一步降低本次预算。EOS 可提前结束；最终 `max_new_tokens` 包括已准备的 IDs，不是额外生成数量。上限不改变普通 `generate()`。保持启动环境不变；Python 导入时读取，native 也会独立校验。
+
+```bash
+# 从 jetson_qwen_test 运行，沿用上级 README 的 Python/TRT/CUDA 环境；不要覆盖原模型。
+export QWEN_PLATFORM=workstation QWEN_CUDA_ARCH=89 QWEN_MAX_DRAFT_TOKENS=100
+source qwen/env.sh
+export QWEN_ONNX_DIR="$PWD/models/qwen/llm"
+export QWEN_PREDGEN_ENGINE_DIR="$PWD/qwen/build/predgen100/engine-sm89"
+# 仅首次构建；已有 llm.engine 时默认拒绝覆盖。生成的 ONNX 位置见构建日志。
+bash qwen/build_engine.sh
+# 源码变更后需重编 owned runtime；本次工作站验证已单独构建如下目录。
+export QWEN_BINDING_DIR="$PWD/qwen/build/predgen100/runtime"
+export EDGELLM_MODEL_DIR="$QWEN_PREDGEN_ENGINE_DIR"
+"$PYTHON" qwen/tools/test_predgen_three_api.py
+```
+
+```python
+from edge_llm import EdgeLLM
+with EdgeLLM(history=False) as model:
+    p = model.prepare(text)
+    first = model.output_token(p, 15)  # 最多消费15个已准备token；不运行GPU推理
+    send_text_to_tts(first.text)
+    await_first_pcm_from_tts()  # 由调用方等待首个音频包/调度信号
+    v = model.verify(latest, p.candidate, accept_top_k=3)  # 只验证，不续写、不发文本
+    ready = model.prepare(latest, v)  # 显式补齐总预算，保留 active KV 租约
+    with model.finalize(ready, max_new_tokens=256) as stream:
+        for chunk in stream:
+            send_text_to_tts(chunk.text)
+```
+
+`output_token(prepared, count)` 只把本次尚未输出的候选 token 切片解码并返回，不触发模型计算、不改 KV lease；可多次调用，游标记录在 prepared state 中。UTF-8 跨切片不完整字节会保留到下一次输出。调用 `finalize()` 时，若仍有候选 token 未输出，会先只输出剩余候选，再从同一 KV 继续 AR；已由 `output_token()` 返回的 token 不会重放。这样应用可以先送出一小段文本，等 TTS 首个 PCM 到达后再启动 `finalize()`，避免首包阶段两边同时占 GPU。TTS 信号等待属于调用方调度，不由 Qwen API/WebSocket 隐式完成。
+
+`finalize` 只消费当前租约，不重新验证或 prefill；支持 `cancel_event`、提前关闭，不提交被取消的历史。实测工作站 profile 0 的 `last_token_ids` min/opt/max 为 `[1,1] / [1,1] / [1,101]`（候选数加 bonus 行），profile 1 始终为 `[1,1]`。最大 FP32 logits 为 `101 × 35749 × 4 = 14,442,596` 字节（约 13.77 MiB，设备和主机各一份；访问 Python `.logits` 还会构造列表）。输入含候选须满足 3072，提示加总响应须满足 KV 4096。默认 100 时旧 9 位置引擎会明确报错；仅显式设置上限不超过 8 时可复用旧验证引擎。普通单位置引擎仍供普通推理使用。降低运行时上限不需重建；超出已有 profile 需重新构建。SM89 不能用于 Jetson。
+
+实测 SM89 的 TensorRT 共享执行上下文为 346,621,440 字节；4090 在载入并热身、100 位置 verify 返回、取消并恢复三个采样点均为 2724 MiB（`nvidia-smi` 进程驻留快照，非瞬时峰值）。构建时 TRT 分配器峰值 6193 MiB，不是推理用量。`tools/test_predgen_three_api.py` 覆盖默认上限和取消恢复；其余短预算兼容测试默认显式选择 8。
+
 ### Turn 边沿 prepare / pause / resume（单 active-KV 租约）
 
-`prepare_candidate(latest, candidate=None, history=session, max_draft_tokens=8, accept_top_k=3)` 验证旧原始 IDs（若有）并补齐**总计最多8个响应 token**，达到内部预算后是明确 `paused=True`，不是 LENGTH/EOS/cancel，不发任何 TTS/text_end，也不提交历史。`PreparedCandidate` 冻结封装 session/version、原输入/裁剪历史、实际写入 KV 长度、最后一个尚未写 KV 的采样 token（或全接受情况下保存的 bonus）及 native generation lease。实际 EOS 可以早于8 token，仍等待 final release 才输出。
+`prepare_candidate(latest, candidate=None, history=session, max_draft_tokens=100, accept_top_k=3)` 验证旧原始 IDs（若有）并补齐**默认总计最多100个响应 token**，达到内部预算后是明确 `paused=True`，不是 LENGTH/EOS/cancel，不发任何 TTS/text_end，也不提交历史。`PreparedCandidate` 冻结封装 session/version、原输入/裁剪历史、实际写入 KV 长度、最后一个尚未写 KV 的采样 token（或全接受情况下保存的 bonus）及 native generation lease。实际 EOS 可以早于预算，仍等待 final release 才输出。
 
 ```python
 # 应用拥有 Turn/VAD 调度；这里只示意边沿，不自动监听每次 ASR 文本变化。
@@ -19,7 +57,7 @@ prepared = model.prepare_candidate(latest_asr, prepared, history=session)
 # 最终 Turn+VAD 确认时，只做CPU input/version/lease检查。
 if not model.prepared_matches(prepared, final_asr, history=session):
     prepared = model.prepare_candidate(final_asr, prepared, history=session)
-with model.resume_prepared(prepared, max_new_tokens=64) as stream:
+with model.resume_prepared(prepared, max_new_tokens=256) as stream:
     for chunk in stream:
         if chunk.text:
             tts_send_text(chunk.text)
@@ -30,38 +68,31 @@ final = stream.result
 
 只有一份 active KV，没有每会话 snapshot；其他会话请求会使旧 prepared handle 过期，原始 candidate IDs 仍可用于重新 prepare。API 同步串行并支持 `cancel_event`；调用方负责最多一个执行中任务/一个最新 pending 输入，supersede 时取消旧 prepare、等返回后再启动最新一次。这里没有隐式调度/后台追赶/Turn/VAD 集成。提前关闭 resume 不提交；仅完整消费 delivered EOS 且 commit=True 最终提交。
 
-`tools/test_predgen_prepare_resume.py` 覆盖暂停8、无候选/旧候选、P1->P2->P3、无重算 final resume、EOS/全接受 bonus/半UTF8、lease/session/reset、取消/close/恢复。SM89 小样例 prepare约48ms、resume首块约0.62ms（非端到端语音延迟）。all-accepted batch 路径与普通 single-token decode 可能因 FP16 数值/tie导致后续贪心文本不同；与相同受约束 batched verify reference 逐文本一致，不能承诺任意输入对所有执行模式 bit-exact。
+`tools/test_predgen_prepare_resume.py` 在 `QWEN_MAX_DRAFT_TOKENS=8` 下覆盖暂停8、无候选/旧候选、P1->P2->P3、无重算 final resume、EOS/全接受 bonus/半UTF8、lease/session/reset、取消/close/恢复。SM89 小样例 prepare约48ms、resume首块约0.62ms（非端到端语音延迟）。all-accepted batch 路径与普通 single-token decode 可能因 FP16 数值/tie导致后续贪心文本不同；与相同受约束 batched verify reference 逐文本一致，不能承诺任意输入对所有执行模式 bit-exact。
 
 原 engine 的 `last_token_ids/logits` 只支持一个位置，不能仅靠 Python 实现真正批量验证。新增构建路径不覆盖它：
 
-```bash
-# 沿用 env.sh / build_runtime.sh 所需的 Python、CUDA、TensorRT 覆盖变量。
-# 工作站必须显式 QWEN_PLATFORM=workstation QWEN_CUDA_ARCH=89；Jetson 在本机构建。
-bash qwen/build_engine.sh --overwrite
-bash qwen/build_runtime.sh
-```
-
-构建输出 `verification-build/engine`；大型资产硬链接，禁止就地编辑这些共享权重。新 ONNX 只将既有 `GatherND` 选择维改为动态，prefill 支持 1–9 个位置；AR decode 仍为单 token，继续使用 CUDA Graph，mmap embedding 不变。SM89 engine 不能部署 Jetson，Jetson 必须重建 engine 和 owned runtime。
+使用上面的独立构建命令。新 ONNX 只将既有 `GatherND` 选择维改为动态，AR decode 继续使用 CUDA Graph，mmap embedding 不变。暂存 ONNX 的大型权重是硬链接，禁止就地编辑。
 
 ```python
-with EdgeLLM('/absolute/new/verification-build/engine') as model:
+with EdgeLLM() as model:
     session = model.new_session()
-    draft = model.draft('你今天', history=session, max_draft_tokens=8)
+    draft = model.draft('你今天', history=session, max_draft_tokens=100)
     result = model.verify_draft('你今天的直播', draft, history=session,
-        accept_top_k=3, max_new_tokens=64, commit=False)
-    # 真正链式更新：直接使用 P2 返回响应的前8个原始 IDs，不另起独立 draft。
+        accept_top_k=3, max_new_tokens=256, commit=False)
+    # 真正链式更新：直接使用 P2 返回响应的前至多100个原始 IDs，不另起独立 draft。
     # 只有调用方确认这是最终文本后才接入 TTS；中间阶段仍用上面的 commit=False。
     with model.stream_verify_draft('你今天的直播怎么样', result.next_candidate,
-            history=session, accept_top_k=3, max_new_tokens=64) as stream:
+            history=session, accept_top_k=3, max_new_tokens=256) as stream:
         for chunk in stream:
             if chunk.text:
                 tts_send_text(chunk.text)  # 示例：由调用方提供；本项目未连接真实 TTS。
     final = stream.result  # 每次调用独立结果，可取 next_candidate / ranks / cache metrics。
 ```
 
-`draft` 不提交历史；不可变 candidate 持有原始 full-vocabulary IDs 和 session version。reset/已提交新轮会使旧 candidate 失效，跨 session/model 拒绝。`verify_draft` 先按**最新 prompt** token 与实际已写 active KV 取最长完全相同前缀（可覆盖 persona/history/稳定 ASR），逻辑截断并仅 causal prefill `最新后缀 + candidate`；单次 engine 执行选取 `prompt[-1]` 至最后 candidate 的 logits，只接受连续 Top3/5 前缀；拒绝位置恢复 target greedy AR。LCP 不跨入 candidate 区域，至少保留 prompt 最后一个位置和两个 prefill 后缀 token；旧 prompt 的 candidate KV 从不复用。原始 candidate IDs 独立保留，新计算 KV 保留接受前缀，逻辑回滚拒绝后尾部，再由 AR 原位覆盖。不做完整响应字符串比较。结果 `next_candidate` 是当前更新响应前8个原始 IDs（EOS 若存在则在末尾），取消时为 None，可直接传给下一 ASR 阶段。
+`draft` 不提交历史；不可变 candidate 持有原始 full-vocabulary IDs 和 session version。reset/已提交新轮会使旧 candidate 失效，跨 session/model 拒绝。`verify_draft` 先按**最新 prompt** token 与实际已写 active KV 取最长完全相同前缀（可覆盖 persona/history/稳定 ASR），逻辑截断并仅 causal prefill `最新后缀 + candidate`；单次 engine 执行选取 `prompt[-1]` 至最后 candidate 的 logits，只接受连续 Top3/5 前缀；拒绝位置恢复 target greedy AR。LCP 不跨入 candidate 区域，至少保留 prompt 最后一个位置和两个 prefill 后缀 token；旧 prompt 的 candidate KV 从不复用。原始 candidate IDs 独立保留，新计算 KV 保留接受前缀，逻辑回滚拒绝后尾部，再由 AR 原位覆盖。不做完整响应字符串比较。结果 `next_candidate` 是当前更新响应前至多100个原始 IDs（EOS 若存在则在末尾），取消时为 None，可直接传给下一 ASR 阶段。
 
-当前续写明确限定 temperature=1/top_p=1/top_k=1（greedy）；Top3/5 接受是启发式，**不是保持精确采样分布的 speculative sampling**。输入/输出/KV 预算、1–8 candidate、目标 reduced/full ID、EOS 最末位置均校验。支持 `cancel_event`，GPU prefill 不可中途抢占，prefill 后和每次 AR 间观察取消；取消不提交。只有 `commit=True` 且 EOS 完成才提交最新文本与最终输出。结果提供 `accepted_ids/text`、`output_ids/text`、逐位置 `ranks`、`top_ids`、诊断 logits、实际 `written_kv`、分阶段秒数和 `cancelled`。底层 forced-prefix/sequential 参数仅为诊断 oracle，不用于公共 API。
+当前续写明确限定 temperature=1/top_p=1/top_k=1（greedy）；Top3/5 接受是启发式，**不是保持精确采样分布的 speculative sampling**。输入/输出/KV 预算、1–100 candidate、目标 reduced/full ID、EOS 最末位置均校验。支持 `cancel_event`，GPU prefill 不可中途抢占，prefill 后和每次 AR 间观察取消；取消不提交。只有 `commit=True` 且 EOS 完成才提交最新文本与最终输出。结果提供 `accepted_ids/text`、`output_ids/text`、逐位置 `ranks`、`top_ids`、诊断 logits、实际 `written_kv`、分阶段秒数和 `cancelled`。底层 forced-prefix/sequential 参数仅为诊断 oracle，不用于公共 API。
 
 `stream_verify_draft` 在 native 验证结束后先发出接受前缀，再逐步输出真实 AR 续写，复用普通流式的 typed `StreamChunk` / 有界队列及同一个增量 UTF-8 decoder。跨 accepted/rejected 边界的半个 UTF-8 字符保留到后续 token，首块可能少于 accepted_text，拒绝的 token 永不发送，EOS 不产生文本且 terminal 只发一次。迭代器整个生命周期持 session/model 锁；提前退出必须使用 `with` 或 `close()`，取消会唤醒队列阻塞 producer 并 join worker，不提交历史。只有消费完 delivered EOS 后才按 commit=True 提交；长度终止不提交，但完整消费后仍可用 `stream.result.next_candidate` 继续下一阶段。`.result` 是每调用结果，不使用共享 last-result 状态。
 
@@ -75,7 +106,7 @@ with EdgeLLM('/absolute/new/verification-build/engine') as model:
 # 必须先决策，再 prepare；不要在已经准备好后分类并继续使用旧 lease。
 tone = model.decide_tone(latest_asr, history=session)
 prepared = model.prepare_candidate(latest_asr, history=session)
-with model.resume_prepared(prepared, max_new_tokens=64) as stream:
+with model.resume_prepared(prepared, max_new_tokens=256) as stream:
     for chunk in stream:
         pass  # 本实验不接 Turn/VAD/WS/TTS
 ```
