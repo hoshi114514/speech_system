@@ -104,8 +104,7 @@ class Drafts:
                                'version': key[1], 'text': text,
                                'has_candidate': candidate is not None})
                 prepared = self.model.prepare(
-                    text, verified=candidate, history=self.session,
-                    max_draft_tokens=self.prepare_tokens,
+                    text, history=self.session, max_draft_tokens=self.prepare_tokens,
                     temperature=0.7, top_p=0.9, top_k=50, cancel_event=stop)
                 self.on_event({'event': 'prepare_finished', 'utterance': uid,
                                'version': key[1], 'text': text})
