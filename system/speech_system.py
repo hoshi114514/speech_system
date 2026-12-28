@@ -373,8 +373,7 @@ class SpeechSystem:
         async with self.lock:
             return await asyncio.wait_for(self._speak(text, on_text, on_audio, max_new_tokens), timeout)
 
-    async def speak_verified(self, key, drafts, *, on_text=None, on_audio=None, timeout=180,
-                             speech_end_wall_time=None, frontend_timing=None):
+    async def speak_verified(self, key, drafts, *, on_text=None, on_audio=None, timeout=180):
         """Final authorized native resume deltas go straight to TTS."""
         async with self.lock:
             # Barrier follows all already-authorized intermediate work. Missing
@@ -386,21 +385,12 @@ class SpeechSystem:
                 drafts.pool, drafts.prefix, key, drafts.prepare_tokens)
             return await asyncio.wait_for(self._speak(None, on_text, on_audio, 256,
                 stream_factory=lambda stop: drafts.resume(key, stop), executor=drafts.pool,
-                prefix_text=prefix.text, speech_end_wall_time=speech_end_wall_time,
-                frontend_timing=frontend_timing), timeout)
+                prefix_text=prefix.text), timeout)
 
     async def _speak(self, text, on_text, on_audio, max_new_tokens,
-                     stream_factory=None, executor=None, prefix_text=None,
-                     speech_end_wall_time=None, frontend_timing=None):
-        request_start = time.perf_counter()
-        start = request_start
-        if speech_end_wall_time is not None:
-            start = request_start - (time.time() - speech_end_wall_time)
-        stats = {'text': '', 'samples': 0, 'chunks': 0,
-                 'request_start_wall_time': time.time(),
-                 'speech_end_wall_time': speech_end_wall_time,
-                 'speech_end_to_request_start_ms': max(0.0, (time.time() - speech_end_wall_time) * 1000)
-                 if speech_end_wall_time else None}
+                     stream_factory=None, executor=None, prefix_text=None):
+        start = time.perf_counter()
+        stats = {'text': '', 'samples': 0, 'chunks': 0}
         def timing(stage, **values):
             if self.memory_debug is not None and stage != 'pcm_chunk_ready':
                 self.memory_debug.snapshot(stage)
@@ -594,8 +584,6 @@ class SpeechSystem:
                     break
             stats['total_ms'] = (time.perf_counter() - start) * 1000
             stats['audio_before_qwen_finished'] = stats.get('first_audio_ms', float('inf')) < stats['qwen_finished_ms']
-            stats['speech_end_to_first_audio_ms'] = stats['first_audio_ms']
-            stats['frontend_timing'] = frontend_timing
             stats['audio_seconds'] = stats['samples'] / 24000
             stats['rtf_e2e'] = stats['total_ms'] / 1000 / stats['audio_seconds'] if stats['audio_seconds'] else None
             stats['qwen_generation_ms'] = stats['qwen_finished_ms'] - stats['tts_ready_ms']
@@ -706,9 +694,7 @@ async def main(args):
                             prepare_tokens=args.frontend_prepare_tokens)
             gate = Gate(vad, turn, asr, drafts, silence_ms=args.frontend_silence_ms,
                         on_event=frontend_event)
-            async def respond(key, **timing_info):
-                speech_end_wall_time = timing_info.get('speech_end_wall_time')
-                frontend_timing = timing_info.get('frontend_timing')
+            async def respond(key):
                 path = output / f'response-{time.time_ns()}.wav'
                 async with reply_audio(path, getattr(args, "output_device", 'default')) as write_audio:
                     stats = await system.speak_verified(key, drafts, on_text=lambda delta: print(delta, end='', flush=True),

@@ -76,7 +76,6 @@ class Drafts:
             payload['duration_ms'] = round((time.perf_counter() - started) * 1000, 3)
         self.on_event(payload)
 
-    def cancel(self):
         with self.lock:
             self.stop.set()
             self.pending = None
