@@ -70,45 +70,88 @@ class VerifiedDraft:
         return getattr(self.diagnostics, name)
 
 
-@dataclass(frozen=True)
-class PredGenVerification:
-    """Strict verify result: accepted candidate IDs only, never generated IDs."""
-    accepted_ids: tuple
-    rejected_index: int
-    state: object
-    diagnostics: object
+@dataclass
+class LLMState:
+    """Mutable state-machine lease for one PredGen turn.
 
-    def __getattr__(self, name):
-        return getattr(self.diagnostics, name)
-
-
-@dataclass(frozen=True)
-class PredGenPrepared:
-    """Immutable prepare lease consumed by finalize or a subsequent prepare."""
+    All strict-flow operations update this object in place.  ``native`` owns
+    the active KV lease; ``draft_ids`` are the latest raw candidate IDs and
+    ``output_tokens_emitted`` is the downstream delivery cursor.
+    """
     owner: object
     session: object
     version: int
     text: str
     turns: tuple
-    state: object
+    native: object
     accepted_ids: tuple
+    draft_ids: tuple
     candidate: CandidateDraft
+    status: str = "prepared"
+    resumable: bool = False
+    draft_budget: int = MAX_DRAFT_TOKENS
+
+    def __getattr__(self, name):
+        """Forward native diagnostics without duplicating them in the Python state."""
+        native = self.__dict__.get("native")
+        if native is not None:
+            return getattr(native, name)
+        raise AttributeError(name)
+
+    @property
+    def state(self):
+        """Compatibility view of the native state used by older callers."""
+        return self.native
+
+    @property
+    def diagnostics(self):
+        return self.native
 
     @property
     def lease(self):
-        return self.state.lease
+        return self.native.lease
 
     @property
     def paused(self):
-        return self.state.paused
+        return bool(self.native.paused)
+
+    @property
+    def cancelled(self):
+        return bool(self.native.cancelled)
+
+    @property
+    def is_resumable(self):
+        return bool(self.resumable or getattr(self.native, "resumable", False))
+
+    @property
+    def output_ids(self):
+        return tuple(self.native.output_ids)
+
+    @property
+    def written_kv(self):
+        return self.native.written_kv
+
+    @property
+    def rejected_index(self):
+        return self.native.rejected_index
+
+    @property
+    def verified_positions(self):
+        return self.native.verified_positions
 
     @property
     def output_tokens_emitted(self):
-        return self.state.output_tokens_emitted
+        return self.native.output_tokens_emitted
 
     @property
     def remaining_output_tokens(self):
-        return max(0, len(self.accepted_ids) - self.output_tokens_emitted)
+        return max(0, len(self.draft_ids) - self.output_tokens_emitted)
+
+
+# Compatibility names: strict verification and preparation now share one
+# mutable state object rather than two unrelated immutable wrappers.
+PredGenPrepared = LLMState
+PredGenVerification = LLMState
 
 
 @dataclass(frozen=True)
@@ -395,100 +438,230 @@ class EdgeLLM:
                     'wall_ms': (time.perf_counter()-start)*1000,
                     'native': native}
 
-    # Strict experimental PredGen API. These are the only new public flow methods;
-    # prepare/verify/finalize intentionally keep validation and continuation separate.
-    def verify(self, text, candidate, *, accept_top_k=3, history=None, cancel_event=None):
-        """Validate candidate IDs only; never samples continuation or emits text."""
+    def _make_state(self, *, text, session, turns, native, accepted_ids, draft_ids,
+                    state=None, status="prepared", resumable=False, draft_budget=None):
+        """Create or mutate the one state-machine object for a PredGen turn."""
+        accepted_ids = tuple(accepted_ids)
+        draft_ids = tuple(draft_ids)
+        target = state
+        if target is None:
+            candidate = CandidateDraft(self, session, session._version if session else 0, draft_ids, "")
+            target = LLMState(self, session, session._version if session else 0, text, tuple(turns),
+                              native, accepted_ids, draft_ids, candidate, status, resumable,
+                              int(draft_budget if draft_budget is not None else (len(draft_ids) or MAX_DRAFT_TOKENS)))
+        else:
+            target.session = session
+            target.version = session._version if session else target.version
+            target.text = text
+            target.turns = tuple(turns)
+            target.native = native
+            target.accepted_ids = accepted_ids
+            target.draft_ids = draft_ids
+            target.candidate = CandidateDraft(self, session, target.version, draft_ids, "")
+            target.status = status
+            target.resumable = bool(resumable)
+            target.draft_budget = int(draft_budget if draft_budget is not None else target.draft_budget)
+        return target
+
+    def _state_from_candidate(self, candidate):
+        if isinstance(candidate, LLMState):
+            if candidate.owner is not self:
+                raise ValueError("state must come from this model")
+            return candidate, candidate.candidate
+        if isinstance(candidate, CandidateDraft) and candidate.owner is self:
+            return None, candidate
+        raise ValueError("candidate/state must come from this model")
+
+    def _state_lease_valid(self, state):
+        return (self._runtime is not None and state.owner is self
+                and state.native.lease == self._runtime.active_lease()
+                and (state.session is None or state.session._version == state.version))
+
+    # Strict experimental PredGen state-machine API.  The same mutable LLMState
+    # is advanced by verify, prepare, output_token and finalize.
+    def verify(self, text, state_or_candidate, *, accept_top_k=3, history=None, cancel_event=None):
+        """Validate retained draft IDs only; update and return the same LLMState."""
         if type(accept_top_k) is not int or accept_top_k not in (3, 5):
             raise ValueError("accept_top_k must be 3 or 5")
-        if isinstance(candidate, PredGenPrepared):
-            candidate = candidate.candidate
-        if not isinstance(candidate, CandidateDraft) or candidate.owner is not self:
-            raise ValueError("candidate must be a draft created by this model")
+        state, candidate = self._state_from_candidate(state_or_candidate)
         if not 1 <= len(candidate.ids) <= MAX_DRAFT_TOKENS:
             raise ValueError("candidate exceeds configured draft limit or is empty")
         with self._lock:
-            request, session, _ = self._prepare(text, history, len(candidate.ids),
+            request, session, turns = self._prepare(text, history, len(candidate.ids),
                 temperature=1., top_p=1., top_k=1)
-            if session is not candidate.session or (session is not None and session._version != candidate.version):
+            expected_session = state.session if state is not None else candidate.session
+            expected_version = state.version if state is not None else candidate.version
+            if session is not expected_session or (session is not None and session._version != expected_version):
                 raise ValueError("candidate belongs to another or changed session")
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Verification cancelled")
             native = self._runtime.verify_draft_only(request, list(candidate.ids), accept_top_k)
-            return PredGenVerification(tuple(native.accepted_ids), native.rejected_index,
-                native, native)
+            accepted = tuple(native.accepted_ids)
+            draft_ids = tuple(candidate.ids)
+            if state is None:
+                state = self._make_state(text=text, session=session, turns=turns, native=native,
+                    accepted_ids=accepted, draft_ids=draft_ids, status="verified")
+            else:
+                state = self._make_state(text=text, session=session, turns=turns, native=native,
+                    accepted_ids=accepted, draft_ids=draft_ids, state=state, status="verified")
+            return state
 
     def prepare(self, text, verified=None, *, history=None, max_draft_tokens=MAX_DRAFT_TOKENS,
-                temperature=0.7, top_p=0.9, top_k=50, cancel_event=None):
-        """Prepare/fill bounded IDs, pausing at the budget without terminal state."""
+                temperature=0.7, top_p=0.9, top_k=50, cancel_event=None, state=None, resume=False):
+        """Fill the draft on the current state; cancellation returns a resumable state."""
         _validate_draft_limit(max_draft_tokens)
         self._validate(text, temperature, top_p, top_k, max_draft_tokens)
+        if state is not None and verified is not None:
+            raise ValueError("pass either state or verified, not both")
+        verified = state if state is not None else verified
         with self._lock:
             session = self._session(history)
+            source_state = verified if isinstance(verified, LLMState) else None
             accepted = ()
             if cancel_event is not None and cancel_event.is_set():
+                if source_state is not None and source_state.is_resumable:
+                    return source_state
                 raise RuntimeError("Preparation cancelled")
-            if isinstance(verified, PredGenVerification):
-                accepted = tuple(verified.accepted_ids)
-            elif isinstance(verified, PredGenPrepared):
-                accepted = tuple(verified.candidate.ids)
+            if source_state is not None:
+                if source_state.owner is not self or source_state.session is not session:
+                    raise ValueError("state belongs to another model/session")
+                accepted = tuple(source_state.accepted_ids)
+                if source_state.native.verified_only:
+                    # verify() already left prompt + accepted prefix KV active.
+                    # Refill via resumePrepared so only the missing candidate is
+                    # decoded; this avoids a second multi-position verification.
+                    if source_state.text != text:
+                        raise ValueError("verified state text does not match prepare text")
+                    if source_state.native.lease != self._runtime.active_lease():
+                        raise ValueError("verified state lease is stale")
+                    channel = self._binding.StreamChannel.create()
+                    done = threading.Event()
+                    watcher = None
+                    if cancel_event is not None:
+                        watcher = threading.Thread(target=lambda: (cancel_event.wait(), channel.cancel()),
+                            name="qwen-prepare-verified-cancel", daemon=True)
+                        watcher.start()
+                    try:
+                        native = self._runtime.resume_prepared(
+                            source_state.native, max_draft_tokens, channel,
+                            temperature, top_p, top_k, False, True)
+                    except BaseException:
+                        self._runtime.invalidate_active_cache()
+                        raise
+                    finally:
+                        done.set()
+                        if watcher is not None:
+                            watcher.join()
+                    prepared_ids = tuple(native.output_ids) or accepted
+                    source_state.native = native
+                    source_state.accepted_ids = prepared_ids
+                    source_state.draft_ids = prepared_ids
+                    source_state.candidate = CandidateDraft(self, session, source_state.version, prepared_ids, "")
+                    source_state.status = "partial" if native.cancelled else "prepared"
+                    source_state.resumable = bool(native.resumable)
+                    source_state.draft_budget = max_draft_tokens
+                    return source_state
+                if source_state.is_resumable:
+                    # A canceled prepare already sampled these IDs under this
+                    # input; resuming the same text should continue from its
+                    # written KV rather than run verification again.
+                    if source_state.text != text:
+                        raise ValueError("new text requires verify(text, state) before prepare")
+                    if source_state.native.lease != self._runtime.active_lease():
+                        raise ValueError("partial prepared lease is stale")
+                    channel = self._binding.StreamChannel.create()
+                    done = threading.Event()
+                    watcher = None
+                    if cancel_event is not None:
+                        watcher = threading.Thread(target=lambda: (cancel_event.wait(), channel.cancel()),
+                            name="qwen-prepare-resume-cancel", daemon=True)
+                        watcher.start()
+                    try:
+                        native = self._runtime.resume_prepared(
+                            source_state.native, max_draft_tokens, channel,
+                            temperature, top_p, top_k, False, True)
+                    except BaseException:
+                        self._runtime.invalidate_active_cache()
+                        raise
+                    finally:
+                        done.set()
+                        if watcher is not None:
+                            watcher.join()
+                    prepared_ids = tuple(native.output_ids) or tuple(source_state.draft_ids)
+                    source_state.native = native
+                    source_state.accepted_ids = prepared_ids
+                    source_state.draft_ids = prepared_ids
+                    source_state.candidate = CandidateDraft(self, session, source_state.version, prepared_ids, "")
+                    source_state.status = "partial" if native.cancelled else "prepared"
+                    source_state.resumable = bool(native.resumable)
+                    source_state.draft_budget = max_draft_tokens
+                    return source_state
+            elif isinstance(verified, CandidateDraft):
+                accepted = tuple(verified.ids)
             elif verified is not None:
-                raise ValueError("verified must be a result from verify or prepare")
+                raise ValueError("verified must be an LLMState or candidate from this model")
             if len(accepted) > max_draft_tokens:
                 raise ValueError("accepted IDs exceed preparation budget")
-            # Native initial preparation owns the single generation and leaves
-            # its active KV at the budget boundary. Do not generate once in
-            # Python and then run a second prepare on the same request.
+            # A verification-only state has already written the exact accepted
+            # prefix KV. Refill from that lease using the accepted IDs, without
+            # discarding/re-prefilling the whole prompt.
             request, session, turns = self._prepare(text, history, max_draft_tokens,
                 temperature=temperature, top_p=top_p, top_k=top_k)
-            state = self._runtime.prepare_candidate(request, list(accepted), 3)
-            # prepare_candidate's paused state contains the full bounded response
-            # and its active KV; do not substitute only the validation prefix.
-            if state.cancelled or (cancel_event is not None and cancel_event.is_set()):
-                self._runtime.discard_prepared()
-                raise RuntimeError("Preparation cancelled")
-            prepared_ids = tuple(state.output_ids)
-            if not prepared_ids:
-                prepared_ids = tuple(state.accepted_ids)
-            draft = CandidateDraft(self, session, session._version if session else 0, prepared_ids, "")
-            return PredGenPrepared(self, session, session._version if session else 0, text,
-                tuple(turns), state, prepared_ids, draft)
+            channel = None
+            done = threading.Event()
+            watcher = None
+            if cancel_event is not None:
+                channel = self._binding.StreamChannel.create()
+                channel.set_stream_interval(1_000_000_000)
+                request.stream_channels = [channel]
+                watcher = threading.Thread(
+                    target=lambda: (cancel_event.wait(), channel.cancel()),
+                    name="qwen-prepare-state-cancel", daemon=True)
+                watcher.start()
+            try:
+                native = self._runtime.prepare_candidate(request, list(accepted), 3)
+            except BaseException:
+                # Native failures do not represent cooperative cancellation; only
+                # those failures revoke the active-KV lease.
+                self._runtime.invalidate_active_cache()
+                raise
+            finally:
+                done.set()
+                if watcher is not None:
+                    watcher.join()
+            prepared_ids = tuple(native.output_ids) or tuple(native.accepted_ids) or accepted
+            resumable = bool(native.resumable or (native.cancelled and prepared_ids and native.written_kv))
+            status = "partial" if native.cancelled else "prepared"
+            return self._make_state(text=text, session=session, turns=turns, native=native,
+                accepted_ids=prepared_ids, draft_ids=prepared_ids, state=source_state,
+                status=status, resumable=resumable, draft_budget=max_draft_tokens)
 
     def output_token(self, prepared, count):
-        """Consume and return up to ``count`` prepared tokens, with no model inference.
-
-        The prepared lease stays valid. Repeated calls consume the next token slice;
-        finalize() resumes from that cursor and never re-emits an already returned ID.
-        """
-        if not isinstance(prepared, PredGenPrepared) or prepared.owner is not self:
-            raise ValueError("prepared must come from this model")
+        """Consume a prepared slice and update the same state without inference."""
+        if not isinstance(prepared, LLMState) or prepared.owner is not self:
+            raise ValueError("state must come from this model")
         if type(count) is not int or not 1 <= count <= MAX_DRAFT_TOKENS:
             raise ValueError(f"count must be an integer in [1, {MAX_DRAFT_TOKENS}]")
         with self._lock:
-            if (self._runtime is None or prepared.state.lease != self._runtime.active_lease()
-                    or (prepared.session is not None and prepared.session._version != prepared.version)):
+            if not self._state_lease_valid(prepared):
                 raise ValueError("prepared KV lease/session is stale; explicitly prepare again")
-            native = self._runtime.output_prepared_tokens(prepared.state, count)
+            native = self._runtime.output_prepared_tokens(prepared.native, count)
+            prepared.status = "outputting"
+            if native.remaining_tokens == 0:
+                prepared.status = "prepared"
             return OutputTokenChunk(tuple(native.token_ids), native.text, native.emitted_tokens,
                                     native.remaining_tokens, native.reached_eos)
 
     def finalize(self, prepared, *, temperature=0.7, top_p=0.9, top_k=50,
                  max_new_tokens=_DEFAULT_RESPONSE_BUDGET, cancel_event=None, commit=True):
-        """Resume prepared generation, optionally after a TTS/output_token barrier.
-
-        For an explicit paced flow, call output_token(prepared, count), send that
-        text downstream, wait for the consumer's signal, call output_token again
-        or finalize. Any token slice already consumed by output_token is not
-        replayed by this stream.
-        """
-        if not isinstance(prepared, PredGenPrepared) or prepared.owner is not self:
-            raise ValueError("prepared must come from this model")
+        """Continue the same state lease; update it again if cancellation occurs."""
+        if not isinstance(prepared, LLMState) or prepared.owner is not self:
+            raise ValueError("state must come from this model")
         self._validate(prepared.text, temperature, top_p, top_k, max_new_tokens)
         with self._lock:
-            if (self._runtime is None or prepared.state.lease != self._runtime.active_lease()
-                    or (prepared.session is not None and prepared.session._version != prepared.version)):
+            if not self._state_lease_valid(prepared):
                 raise ValueError("prepared KV lease/session is stale; explicitly prepare again")
-            if max_new_tokens < len(prepared.accepted_ids):
+            if max_new_tokens < len(prepared.draft_ids):
                 raise ValueError("max_new_tokens must cover the full prepared output")
         handle = VerificationStream()
         handle._iterator = self._resume_prepared(handle, prepared, max_new_tokens, cancel_event, commit,
@@ -619,52 +792,75 @@ class EdgeLLM:
         handle._iterator=self._resume_prepared(handle,prepared,max_new_tokens,cancel_event,commit)
         return handle
 
-    def _resume_prepared(self,handle,prepared,max_new_tokens,cancel_event,commit,sampling=None):
-        expected = PredGenPrepared if sampling is not None else PreparedCandidate
-        if not isinstance(prepared, expected) or prepared.owner is not self:
-            raise ValueError("foreign prepared state")
+    def _resume_prepared(self, handle, prepared, max_new_tokens, cancel_event, commit, sampling=None):
+        if not isinstance(prepared, LLMState) or prepared.owner is not self:
+            raise ValueError("state must come from this model")
         if sampling is None:
             self._validate(prepared.text, 1., 1., 1, max_new_tokens)
         with self._lock:
-            if (self._runtime is None or prepared.state.lease!=self._runtime.active_lease()
-                    or (prepared.session and prepared.session._version!=prepared.version)):
+            if not self._state_lease_valid(prepared):
                 raise ValueError("prepared KV lease/session is stale; explicitly prepare again")
-            if max_new_tokens<len(prepared.candidate.ids):raise ValueError("budget smaller than prepared response")
-            channel=self._binding.StreamChannel.create()
-            if cancel_event is not None and cancel_event.is_set():raise RuntimeError("Resume cancelled")
-            results=[];errors=[];done=threading.Event();delivered=False;eos=False
+            if max_new_tokens < len(prepared.draft_ids):
+                raise ValueError("budget smaller than prepared response")
+            channel = self._binding.StreamChannel.create()
+            if cancel_event is not None and cancel_event.is_set():
+                prepared.status = "partial"
+                prepared.resumable = True
+                raise RuntimeError("Resume cancelled before native work")
+            results, errors = [], []
+            done = threading.Event()
+            delivered = False
+            eos = False
+            prepared.status = "finalizing"
+
             def run():
-                try:results.append(self._runtime.resume_prepared(
-                    prepared.state, max_new_tokens, channel, *(sampling or (1., 1., 1))))
-                except BaseException as exc:errors.append(exc)
-                finally:done.set()
-            worker=threading.Thread(target=run,name="qwen-resume");worker.start()
+                try:
+                    results.append(self._runtime.resume_prepared(
+                        prepared.native, max_new_tokens, channel,
+                        *(sampling or (1., 1., 1)), True, False))
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    done.set()
+
+            worker = threading.Thread(target=run, name="qwen-resume")
+            worker.start()
             try:
                 while True:
-                    if cancel_event is not None and cancel_event.is_set():channel.cancel();break
-                    chunk=channel.wait_pop(25)
+                    if cancel_event is not None and cancel_event.is_set():
+                        channel.cancel()
+                    chunk = channel.wait_pop(25)
                     if chunk is not None:
                         yield chunk
                         if chunk.finished:
-                            delivered=True;eos=chunk.reason==self._binding.FinishReason.END_ID;break
+                            delivered = True
+                            eos = chunk.reason == self._binding.FinishReason.END_ID
+                            break
                     elif done.is_set():
-                        if errors:raise errors[0]
+                        if errors:
+                            raise errors[0]
                         raise RuntimeError("Resume ended without terminal chunk")
             finally:
-                if not delivered:channel.cancel()
+                if not delivered:
+                    channel.cancel()
                 worker.join()
                 if results:
-                    result=results[0]
-                    successful=delivered and not result.cancelled and not errors and not (
+                    result = results[0]
+                    successful = delivered and not result.cancelled and not errors and not (
                         cancel_event is not None and cancel_event.is_set())
-                    session=prepared.session
-                    if successful and eos and commit and session is not None:
-                        session._turns=list(prepared.turns)+[(prepared.text,result.output_text)];session._version+=1
-                    candidate=None
-                    if successful and sampling is None:candidate=CandidateDraft(self,session,session._version if session else 0,
-                        tuple(result.output_ids[:MAX_DRAFT_TOKENS]),"")
-                    handle.result = result if sampling is not None else VerifiedDraft(result,candidate)
-            if errors:raise errors[0]
+                    prepared.native = result
+                    prepared.draft_ids = tuple(result.output_ids[:MAX_DRAFT_TOKENS]) or prepared.draft_ids
+                    prepared.candidate = CandidateDraft(self, prepared.session, prepared.version,
+                                                        prepared.draft_ids, "")
+                    prepared.status = "completed" if successful and eos else (
+                        "partial" if result.resumable else "cancelled")
+                    prepared.resumable = bool(result.resumable)
+                    if successful and eos and commit and prepared.session is not None:
+                        prepared.session._turns = list(prepared.turns) + [(prepared.text, result.output_text)]
+                        prepared.session._version += 1
+                    handle.result = result
+            if errors:
+                raise errors[0]
 
     def stream_verify_draft(self, text, candidate, *, accept_top_k=3, max_new_tokens=_DEFAULT_RESPONSE_BUDGET,
                             history=None, cancel_event=None, commit=True):

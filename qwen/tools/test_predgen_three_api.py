@@ -48,7 +48,7 @@ def main():
             try:
                 call(*args)
             except RuntimeError as exc:
-                assert 'budget' in str(exc) or 'limit' in str(exc), str(exc)
+                assert ('budget' in str(exc) or 'limit' in str(exc) or 'profile' in str(exc)), str(exc)
             else:
                 raise AssertionError('native draft bound bypassed')
         prepared = model.prepare(PROMPT, temperature=.7, top_p=.9, top_k=50)
@@ -59,7 +59,7 @@ def main():
         verified_mib = gpu_mib()
         assert isinstance(checked, PredGenVerification)
         assert checked.accepted_ids == tuple(checked.state.accepted_ids)
-        assert not checked.state.output_ids and not checked.output_text
+        assert checked.verified_only and not checked.output_ids and not checked.output_text
         assert checked.verified_positions == limit and len(checked.ranks) == limit
         assert len(checked.top_ids) == limit + 1 and checked.vocab_size == 35749
         assert len(checked.logits) == (limit + 1) * checked.vocab_size

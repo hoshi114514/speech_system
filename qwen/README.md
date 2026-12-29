@@ -40,7 +40,28 @@ with EdgeLLM(history=False) as model:
             send_text_to_tts(chunk.text)
 ```
 
-`output_token(prepared, count)` 只把本次尚未输出的候选 token 切片解码并返回，不触发模型计算、不改 KV lease；可多次调用，游标记录在 prepared state 中。UTF-8 跨切片不完整字节会保留到下一次输出。调用 `finalize()` 时，若仍有候选 token 未输出，会先只输出剩余候选，再从同一 KV 继续 AR；已由 `output_token()` 返回的 token 不会重放。这样应用可以先送出一小段文本，等 TTS 首个 PCM 到达后再启动 `finalize()`，避免首包阶段两边同时占 GPU。TTS 信号等待属于调用方调度，不由 Qwen API/WebSocket 隐式完成。
+### 状态机：部分 prepare 可取消后续跑
+
+严格 PredGen API 的返回对象现在是同一个可变 `LLMState`。它保存当前输入文本/裁剪历史、native active-KV lease、draft IDs、已验证前缀、输出游标和状态（`prepared` / `partial` / `verified` / `outputting` / `finalizing` / `completed`）。所有严格操作都更新同一个 state。
+
+```python
+state = model.prepare(text_1, max_draft_tokens=100, cancel_event=stop)
+# 如果被协作式取消，prepare 正常返回 state.status == 'partial'，不会清空 KV 或草稿。
+
+state = model.verify(text_2, state, accept_top_k=3)  # 只验证旧 draft；同一个对象，status='verified'
+state = model.prepare(text_2, verified=state, max_draft_tokens=100)  # 只补齐；同一个对象
+
+first = model.output_token(state, 15)  # 只消费 draft，不做 GPU 推理
+send_text_to_tts(first.text)
+await_first_pcm_from_tts()
+with model.finalize(state, max_new_tokens=256) as stream:
+    for chunk in stream:
+        send_text_to_tts(chunk.text)
+```
+
+取消的 prepare 会保留 native 返回的 `output_ids`、`written_kv`、lease 和 resumable 标记。新的 `text_2` 必须先经 `verify(text_2, state)` 更新 prompt 下的已接受前缀，再由 `prepare(text_2, verified=state)` 补齐；verify 不采样/续写，prepare 才负责 refill。同一模型的 native/GPU 操作仍然串行：调用方先设置取消事件并等待旧 `prepare()` 返回（worker 已 join），再对同一个 state 调用 verify/prepare，不能并发启动第二个操作。若对同一文本恢复被取消的 prepare，可传回同一个 partial state；它会从现有 KV 和 token 位置续跑，不从空候选重新生成。
+
+`output_token()` 会单调推进 state 内的 cursor 与 UTF-8 pending bytes；finalize 从 cursor 后继续，取消后也会把 native 部分结果写回同一个 state。状态只有在 EOS 完整结束时提交 history。显式 `discard_prepared(state)` 仍可让调用方主动放弃 legacy prepared lease；不要把它用于正常取消恢复。
 
 `finalize` 只消费当前租约，不重新验证或 prefill；支持 `cancel_event`、提前关闭，不提交被取消的历史。实测工作站 profile 0 的 `last_token_ids` min/opt/max 为 `[1,1] / [1,1] / [1,101]`（候选数加 bonus 行），profile 1 始终为 `[1,1]`。最大 FP32 logits 为 `101 × 35749 × 4 = 14,442,596` 字节（约 13.77 MiB，设备和主机各一份；访问 Python `.logits` 还会构造列表）。输入含候选须满足 3072，提示加总响应须满足 KV 4096。默认 100 时旧 9 位置引擎会明确报错；仅显式设置上限不超过 8 时可复用旧验证引擎。普通单位置引擎仍供普通推理使用。降低运行时上限不需重建；超出已有 profile 需重新构建。SM89 不能用于 Jetson。
 

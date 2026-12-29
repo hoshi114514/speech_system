@@ -172,9 +172,10 @@ public:
         return mRuntime->outputPreparedTokens(state, count);
     }
     LLMInferenceRuntime::DraftVerificationResult resumePrepared(LLMInferenceRuntime::DraftVerificationResult const& state,
-        int32_t budget,std::shared_ptr<StreamChannel> const& channel, float temperature, float topP, int64_t topK)
+        int32_t budget,std::shared_ptr<StreamChannel> const& channel, float temperature, float topP, int64_t topK,
+        bool streamOutput, bool pauseAtBudget)
     {
-        try { return mRuntime->resumePrepared(state,budget,channel,mStream.get(),temperature,topP,topK); }
+        try { return mRuntime->resumePrepared(state,budget,channel,mStream.get(),temperature,topP,topK,streamOutput,pauseAtBudget); }
         catch (...) { mRuntime->invalidateActiveCache(); throw; }
     }
     uint64_t activeLease() const { return mRuntime->activeLease(); }
@@ -288,6 +289,8 @@ PYBIND11_MODULE(_qwen_runtime, m)
         .def_readonly("verification_seconds", &LLMInferenceRuntime::DraftVerificationResult::verificationSeconds)
         .def_readonly("continuation_seconds", &LLMInferenceRuntime::DraftVerificationResult::continuationSeconds)
         .def_readonly("cancelled", &LLMInferenceRuntime::DraftVerificationResult::cancelled)
+        .def_readonly("resumable", &LLMInferenceRuntime::DraftVerificationResult::resumable)
+        .def_readonly("verified_only", &LLMInferenceRuntime::DraftVerificationResult::verifiedOnly)
         .def_readonly("accepted_ids", &LLMInferenceRuntime::DraftVerificationResult::acceptedIds)
         .def_readonly("output_ids", &LLMInferenceRuntime::DraftVerificationResult::outputIds)
         .def_readonly("ranks", &LLMInferenceRuntime::DraftVerificationResult::ranks)
@@ -506,6 +509,7 @@ PYBIND11_MODULE(_qwen_runtime, m)
             py::call_guard<py::gil_scoped_release>(), "Consume a prepared token slice without model inference")
         .def("resume_prepared", &PyLLMRuntime::resumePrepared,py::arg("state"),py::arg("budget"),py::arg("channel"),
             py::arg("temperature")=1.0f, py::arg("top_p")=1.0f, py::arg("top_k")=1,
+            py::arg("stream_output")=true, py::arg("pause_at_budget")=false,
             py::call_guard<py::gil_scoped_release>())
         .def("active_lease", &PyLLMRuntime::activeLease)
         .def("discard_prepared", &PyLLMRuntime::discardPrepared)

@@ -142,7 +142,7 @@ public:
         std::vector<float> logits;
         std::string acceptedText, outputText;
         double verificationSeconds{0}, continuationSeconds{0};
-        bool cancelled{false}, paused{false};
+        bool cancelled{false}, paused{false}, resumable{false}, verifiedOnly{false};
         uint64_t lease{0};
         int32_t bonusId{0};
         int32_t reusedInputTokens{0}, computedInputTokens{0}, verifiedPositions{0};
@@ -173,7 +173,7 @@ public:
         int32_t acceptTopK, cudaStream_t);
     DraftVerificationResult resumePrepared(DraftVerificationResult const&, int32_t maxTokens,
         std::shared_ptr<StreamChannel> const&, cudaStream_t, float temperature = 1.0f,
-        float topP = 1.0f, int64_t topK = 1);
+        float topP = 1.0f, int64_t topK = 1, bool streamOutput = true, bool pauseAtBudget = false);
     uint64_t activeLease() const { return mActiveLease; }
     void discardPrepared() { invalidateActiveCache(); }
 

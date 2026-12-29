@@ -182,7 +182,8 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
         && request.streamChannels[0]->isCancelled(); };
     check::check(!cancelled(), "Verification cancelled before prefill");
     auto const limit = draftLimit();
-    check::check((!candidates.empty() || (pauseAtBudget && !validationOnly)) && candidates.size() <= static_cast<size_t>(limit)
+    check::check((!candidates.empty() || ((pauseAtBudget || validationOnly) && candidates.size() == 0))
+        && candidates.size() <= static_cast<size_t>(limit)
         && request.maxGenerateLength >= static_cast<int32_t>(candidates.size()),
         "Expected candidate IDs within configured draft and output budgets");
     auto shape = mBaseExecutor->getProfileShape("last_token_ids", 0, nvinfer1::OptProfileSelector::kMAX);
@@ -319,11 +320,18 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     auto const continuationStart=std::chrono::steady_clock::now();
     if (validationOnly)
     {
-        result.outputIds.clear();
+        // Keep the exact prompt + accepted candidate KV as the active reusable
+        // prefix for the subsequent prepare refill. Candidate tokens from the
+        // rejected suffix never enter this metadata.
+        mActiveTokenIds = prompt;
+        mActiveTokenIds.insert(mActiveTokenIds.end(), result.acceptedIds.begin(), result.acceptedIds.end());
+        mActiveLoraName.clear();
+        result.outputIds = result.acceptedIds;
         result.outputText.clear();
         result.acceptedText.clear();
-        result.bonusId = 0;
-        result.paused = false;
+        result.bonusId = result.topIds[accepted];
+        result.paused = true;
+        result.verifiedOnly = true;
         result.writtenKV = p + accepted;
         result.lease = mActiveLease;
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -382,6 +390,7 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     result.writtenKV=p+static_cast<int32_t>(result.outputIds.size())
         -(result.outputIds.size()>result.acceptedIds.size()?1:0);
     result.cancelled=cancelled();
+    result.resumable=result.cancelled && result.writtenKV>=p;
     mHostReuseKVCacheLengths.dataPointer<int32_t>()[0]=result.writtenKV;
     cache.resetForNewSequences(mHostReuseKVCacheLengths,stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -394,6 +403,7 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraft(
     }
     result.paused=pauseAtBudget && !result.cancelled && !result.outputIds.empty()
         && result.outputIds.back()!=result.eosId;
+    result.resumable=result.cancelled && result.writtenKV>=p;
     result.lease=mActiveLease;
     result.bonusId=result.topIds[accepted];
     result.continuationSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-continuationStart).count();
@@ -416,8 +426,10 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::verifyDraftOnl
     result.outputIds.clear();
     result.outputText.clear();
     result.acceptedText.clear();
-    result.bonusId = 0;
-    result.paused = false;
+    // Keep the state explicitly paused/resumable, while outputIds stays empty
+    // so verification never exposes candidate text or a generated continuation.
+    result.paused = true;
+    result.verifiedOnly = true;
     return result;
 }
 
@@ -428,30 +440,13 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::prepareCandida
     auto const limit = draftLimit();
     check::check(request.maxGenerateLength >= 1 && request.maxGenerateLength <= limit,
         "Preparation budget exceeds configured draft limit or is nonpositive");
-    // Initial preparation takes the ordinary generation path, bypassing verifyDraft.
-    checkDraftProfile(mBaseExecutor->getProfileShape("last_token_ids", 0, nvinfer1::OptProfileSelector::kMAX), limit);
+    // Initial preparation uses the same bounded decoder as refill. The empty
+    // candidate is valid here: the prompt prefill produces row0/bonus and the
+    // decoder advances until budget, EOS, or cooperative cancellation. Returning
+    // DraftVerificationResult preserves all sampled IDs and the written KV.
     if (ids.empty())
     {
-        LLMGenerationResponse response;
-        // The internal length pause must not publish text or a terminal event.
-        auto silent = request;
-        silent.streamChannels.clear();
-        silent.onTokenGenerated.reset();
-        check::check(handleRequest(silent, response, stream), "Initial preparation generation failed");
-        check::check(response.outputIds.size() == 1, "Initial preparation expected one batch result");
-        DraftVerificationResult result;
-        result.outputIds = response.outputIds[0];
-        result.acceptedIds = result.outputIds;
-        result.outputText = response.outputTexts.empty() ? std::string{} : response.outputTexts[0];
-        result.acceptedText = result.outputText;
-        result.eosId = mTokenizer->getEosId();
-        // handleRequest publishes only written KV, excluding the pending last sample.
-        result.promptTokens = static_cast<int32_t>(mActiveTokenIds.size())
-            - static_cast<int32_t>(result.outputIds.size()) + 1;
-        result.writtenKV = static_cast<int32_t>(mActiveTokenIds.size());
-        result.paused = !result.outputIds.empty() && result.outputIds.back() != result.eosId;
-        result.lease = mActiveLease;
-        return result;
+        return verifyDraft(request, ids, topK, stream, {}, false, false, true, false);
     }
     return verifyDraft(request,ids,topK,stream,{},false,false,true);
 }
@@ -459,9 +454,9 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::prepareCandida
 LLMInferenceRuntime::PreparedTokenOutput LLMInferenceRuntime::outputPreparedTokens(
     DraftVerificationResult& prepared, int32_t maxTokens)
 {
-    check::check(mActiveCacheEnabled && prepared.lease == mActiveLease && !prepared.cancelled
-        && !prepared.outputIds.empty()
-        && (prepared.paused || prepared.outputIds.back() == prepared.eosId)
+    check::check(mActiveCacheEnabled && prepared.lease == mActiveLease &&
+        !prepared.outputIds.empty()
+        && (prepared.paused || prepared.resumable || prepared.outputIds.back() == prepared.eosId)
         && prepared.writtenKV == static_cast<int32_t>(mActiveTokenIds.size()),
         "Prepared KV lease is stale or not paused/terminal");
     check::check(maxTokens > 0, "Output token count must be positive");
@@ -500,26 +495,37 @@ LLMInferenceRuntime::PreparedTokenOutput LLMInferenceRuntime::outputPreparedToke
 LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::resumePrepared(
     DraftVerificationResult const& prepared,int32_t maxTokens,
     std::shared_ptr<StreamChannel> const& channel,cudaStream_t stream,
-    float temperature, float topP, int64_t topK)
+    float temperature, float topP, int64_t topK, bool streamOutput, bool pauseAtBudget)
 {
-    check::check(prepared.lease==mActiveLease && !prepared.cancelled && !prepared.outputIds.empty()
-        && prepared.writtenKV==static_cast<int32_t>(mActiveTokenIds.size()),"Prepared KV lease is stale");
-    check::check(channel && !channel->isCancelled() && maxTokens>=static_cast<int32_t>(prepared.outputIds.size())
+    bool const verifiedOnly = prepared.verifiedOnly;
+    std::vector<int32_t> const seedIds = verifiedOnly ? prepared.acceptedIds : prepared.outputIds;
+    check::check(prepared.lease==mActiveLease
+        && (prepared.paused || prepared.resumable || verifiedOnly
+            || (!prepared.outputIds.empty() && prepared.outputIds.back()==prepared.eosId))
+        && (!seedIds.empty() || verifiedOnly)
+        && prepared.writtenKV==static_cast<int32_t>(mActiveTokenIds.size()),
+        "Prepared KV lease is stale or not resumable");
+    check::check(channel && !channel->isCancelled() && maxTokens>=static_cast<int32_t>(seedIds.size())
         && prepared.promptTokens+maxTokens<=mDeployment.base.maxKVCacheCapacity,"Resume cancelled or exceeds response/KV budget");
     ++mActiveLease; // A resume consumes this lease, even if subsequently cancelled.
     DraftVerificationResult result=prepared;
     result.paused=false;result.lease=mActiveLease;
+    result.verifiedOnly=false;
     result.reusedInputTokens=prepared.writtenKV;result.computedInputTokens=0;result.verifiedPositions=0;
     result.verificationSeconds=0;
     auto start=std::chrono::steady_clock::now();
     DecodingInferenceContext context;
     context.initialize(1,maxTokens,std::nullopt,OptionalInputTensors{},"",stream);
     context.temperature=temperature;context.topP=topP;context.topK=topK;
-    context.tokenIds[0]=prepared.outputIds;context.currentGenerateLengths[0]=prepared.outputIds.size();
-    context.slotStreams[0].sentTokenCount=static_cast<size_t>(prepared.outputTokensEmitted);
-    context.slotStreams[0].lastEmittedTokenCount=static_cast<size_t>(prepared.outputTokensEmitted);
+    context.tokenIds[0]=seedIds;context.currentGenerateLengths[0]=seedIds.size();
+    context.slotStreams[0].sentTokenCount=static_cast<size_t>(verifiedOnly ? 0 : prepared.outputTokensEmitted);
+    context.slotStreams[0].lastEmittedTokenCount=static_cast<size_t>(verifiedOnly ? 0 : prepared.outputTokensEmitted);
     context.slotStreams[0].pendingBytes=prepared.pendingOutputBytes;
-    attachStreamChannel(channel,0);context.slotStreams[0].channel=channel;
+    if(streamOutput && !pauseAtBudget)
+    {
+        check::check(static_cast<bool>(channel), "Streaming resume requires a channel");
+        attachStreamChannel(channel,0);context.slotStreams[0].channel=channel;
+    }
     StreamChannelFinalizer finalizer(context,*mTokenizer);
     int32_t written=prepared.writtenKV;
     // Ordinary generation evicts the finished slot. Restore its logical length,
@@ -528,16 +534,17 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::resumePrepared
     mHostReuseKVCacheLengths.dataPointer<int32_t>()[0] = written;
     mSharedResources->cacheManagers[0]->resetForNewSequences(mHostReuseKVCacheLengths, stream);
     auto emit=[&]() {
-        bool terminal=channel->isCancelled() || context.tokenIds[0].back()==prepared.eosId
+        bool terminal=channel->isCancelled()
+            || (!context.tokenIds[0].empty() && context.tokenIds[0].back()==prepared.eosId)
             || context.currentGenerateLengths[0]>=maxTokens;
         context.finishedStates[0]=terminal?1:0;
         if(terminal) context.slotStreams[0].terminalReason=channel->isCancelled()?FinishReason::kCancelled:
             (context.tokenIds[0].back()==prepared.eosId?FinishReason::kEndId:FinishReason::kLength);
-        decodePerSlot(context,*mTokenizer);emitChunks(context);
+        if(streamOutput) { decodePerSlot(context,*mTokenizer);emitChunks(context); }
         return terminal;
     };
     bool terminal=emit(); // Release prepared UTF8-safe prefix before any AR GPU work.
-    if(!terminal && written==prepared.promptTokens+static_cast<int32_t>(prepared.outputIds.size()))
+    if(!terminal && written==prepared.promptTokens+static_cast<int32_t>(seedIds.size()))
     {
         // All prepared IDs came from accepted/written KV. Saved bonus is the next
         // distribution's greedy sample, not a token requiring another prefill.
@@ -547,13 +554,25 @@ LLMInferenceRuntime::DraftVerificationResult LLMInferenceRuntime::resumePrepared
     auto& strategy=mDecoderRegistry->cachePrimingStrategy();
     while(!terminal)
     {
+        if(!streamOutput && !terminal)
+        {
+            check::check(strategy.decodeStep(context), "Prepared draft refill failed");
+            ++written;
+            terminal = channel->isCancelled() || context.tokenIds[0].back()==prepared.eosId
+                || context.currentGenerateLengths[0]>=maxTokens;
+            continue;
+        }
         if(channel->isCancelled()) { emit();break; }
         check::check(strategy.decodeStep(context),"Prepared AR resume failed");
         ++written;
         terminal=emit();
     }
     result.outputIds=context.tokenIds[0];result.writtenKV=written;
-    result.cancelled=channel->isCancelled();
+    result.cancelled=streamOutput && channel->isCancelled();
+    result.paused=(!streamOutput && !result.outputIds.empty() && result.outputIds.back()!=prepared.eosId)
+        || (pauseAtBudget && !result.cancelled && !result.outputIds.empty()
+            && result.outputIds.back()!=prepared.eosId);
+    result.resumable=result.cancelled && !result.outputIds.empty() && result.writtenKV>=prepared.promptTokens;
     auto prompt=mActiveTokenIds;
     prompt.resize(prepared.promptTokens);
     mActiveTokenIds=std::move(prompt);
