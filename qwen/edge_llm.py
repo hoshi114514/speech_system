@@ -32,6 +32,14 @@ MAX_DRAFT_TOKENS = int(_raw_limit)
 _DEFAULT_RESPONSE_BUDGET = max(64, MAX_DRAFT_TOKENS)
 
 
+def _cancel_watcher(cancel_event, done, channel):
+    """Cancel a native stream only on request; exit when its owner finishes."""
+    while not done.wait(0.01):
+        if cancel_event.is_set():
+            channel.cancel()
+            return
+
+
 def _load_binding():
     os.environ.setdefault("EDGELLM_MMAP_EMBEDDING", "1")
     os.environ["EDGELLM_PLUGIN_PATH"] = os.environ.get(
@@ -538,7 +546,9 @@ class EdgeLLM:
                     done = threading.Event()
                     watcher = None
                     if cancel_event is not None:
-                        watcher = threading.Thread(target=lambda: (cancel_event.wait(), channel.cancel()),
+                        watcher = threading.Thread(
+                            target=_cancel_watcher,
+                            args=(cancel_event, done, channel),
                             name="qwen-prepare-verified-cancel", daemon=True)
                         watcher.start()
                     try:
@@ -573,7 +583,9 @@ class EdgeLLM:
                     done = threading.Event()
                     watcher = None
                     if cancel_event is not None:
-                        watcher = threading.Thread(target=lambda: (cancel_event.wait(), channel.cancel()),
+                        watcher = threading.Thread(
+                            target=_cancel_watcher,
+                            args=(cancel_event, done, channel),
                             name="qwen-prepare-resume-cancel", daemon=True)
                         watcher.start()
                     try:
@@ -615,7 +627,8 @@ class EdgeLLM:
                 channel.set_stream_interval(1_000_000_000)
                 request.stream_channels = [channel]
                 watcher = threading.Thread(
-                    target=lambda: (cancel_event.wait(), channel.cancel()),
+                    target=_cancel_watcher,
+                    args=(cancel_event, done, channel),
                     name="qwen-prepare-state-cancel", daemon=True)
                 watcher.start()
             try:
