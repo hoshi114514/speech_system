@@ -49,6 +49,41 @@ async def run_tts_only(tts, text, path, timeout):
     return stats, (time.perf_counter() - start) * 1000
 
 
+def release_prepared_state(model, prepared):
+    """Release a state-machine lease for benchmark isolation.
+
+    The current public compatibility discard_prepared() accepts the legacy
+    PreparedCandidate wrapper, while the state-machine API returns LLMState.
+    Fall back to the runtime owner for the latter so the next mode does not
+    retain the previous mode's active KV lease.
+    """
+    discard = getattr(model, 'discard_prepared', None)
+    if callable(discard):
+        try:
+            discard(prepared)
+            return
+        except (TypeError, ValueError):
+            pass
+    runtime = getattr(model, '_runtime', None)
+    if runtime is None:
+        raise RuntimeError('Qwen runtime does not expose prepared-state cleanup')
+    if getattr(prepared, 'lease', None) != runtime.active_lease():
+        raise RuntimeError('Prepared state lease changed before benchmark cleanup')
+    runtime.discard_prepared()
+
+
+async def prepare_state(model, prompt, count):
+    started = time.perf_counter()
+    prepared = await asyncio.to_thread(
+        model.prepare, prompt, max_draft_tokens=count,
+        temperature=0.7, top_p=0.9, top_k=50)
+    prepare_ms = (time.perf_counter() - started) * 1000
+    output_started = time.perf_counter()
+    prefix = await asyncio.to_thread(model.output_token, prepared, count)
+    output_ms = (time.perf_counter() - output_started) * 1000
+    return prepared, prefix, prepare_ms, output_ms
+
+
 def drop_file_caches():
     os.sync()
     if os.geteuid() == 0:
@@ -131,6 +166,33 @@ async def main(args):
         rows.append({'mode': 'cosyvoice_only_concurrent_text', 'input_text': concurrent_text,
                      'total_ms': paired_stats['total_ms'], 'wav': str(paired_path), **paired_stats})
 
+        # Prefix-only: prepare a bounded Qwen prefix, send only the decoded
+        # prefix text to CosyVoice, then discard the Qwen lease before measuring.
+        # This isolates the effect of incomplete text from retained GPU state.
+        prefix_state, prefix_chunk, prefix_prepare_ms, prefix_output_ms = await prepare_state(
+            model, args.prompt, args.prepare_tokens)
+        prefix_path = output / f'qwen-prefix-only-tts-{time.time_ns()}.wav'
+        prefix_stats, _ = await run_tts_only(tts, prefix_chunk.text, prefix_path, args.timeout)
+        release_prepared_state(model, prefix_state)
+        rows.append({'mode': 'qwen_prefix_only_tts', 'prompt': args.prompt,
+                     'prefix_text': prefix_chunk.text, 'prepare_ms': prefix_prepare_ms,
+                     'output_token_ms': prefix_output_ms, 'wav': str(prefix_path),
+                     **prefix_stats})
+
+        # Prepared-state-resident: retain the prepared Qwen KV lease while
+        # CosyVoice receives a complete fixed answer. No Qwen finalize runs.
+        # This isolates whether resident prepared GPU state alone affects TTS.
+        resident_text = concurrent_text
+        resident_state, resident_prefix, resident_prepare_ms, resident_output_ms = await prepare_state(
+            model, args.prompt, args.prepare_tokens)
+        resident_path = output / f'qwen-prepared-state-resident-tts-{time.time_ns()}.wav'
+        resident_stats, _ = await run_tts_only(tts, resident_text, resident_path, args.timeout)
+        release_prepared_state(model, resident_state)
+        rows.append({'mode': 'qwen_prepared_state_resident_tts', 'prompt': args.prompt,
+                     'input_text': resident_text, 'prepared_prefix_text': resident_prefix.text,
+                     'prepare_ms': resident_prepare_ms, 'output_token_ms': resident_output_ms,
+                     'wav': str(resident_path), **resident_stats})
+
         report = {'python': sys.version, 'qwen_root': str(QWEN), 'model_dir': str(MODEL),
                   'cosyvoice_root': str(tts.root), 'cosyvoice_model_dir': os.environ.get('COSYVOICE_MODEL_DIR'),
                   'modes': rows}
@@ -150,6 +212,8 @@ if __name__ == '__main__':
     parser.add_argument('--tts-text', default='今天天气很好，我们一起出去散步吧。')
     parser.add_argument('--output-dir', default=str(BASE / 'outputs'))
     parser.add_argument('--max-new-tokens', type=int, default=128)
+    parser.add_argument('--prepare-tokens', type=int, default=15,
+                        help='Prepared prefix size for prefix/state-resident modes')
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--drop-caches-after-load', action='store_true',
                         help='Drop file cache after Qwen and each CosyVoice worker becomes ready; requires sudo -v')
