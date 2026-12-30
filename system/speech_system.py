@@ -207,6 +207,14 @@ class NativeTTS:
                 if kind == 'error':
                     if not request['error'].done():
                         request['error'].set_result(RuntimeError(event.get('message', 'Native worker failed')))
+                elif worker == 'llm' and kind == 'llm_chunk_timing':
+                    wall_time = time.time()
+                    timed = {**event, 'wall_time': wall_time,
+                             'wall_clock': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(wall_time)) +
+                             f'.{int((wall_time % 1) * 1000):03d}'}
+                    request.setdefault('cosyvoice_llm_timings', []).append(timed)
+                    print('[cosyvoice-timing] ' + json.dumps(timed, ensure_ascii=False),
+                          file=sys.stderr, flush=True)
                 elif worker == 'llm' and kind == 'speech_token':
                     request.setdefault('first_speech_token_at', time.perf_counter())
                     await self.command('acoustic', {'op': 'tokens', 'generation': g, 'tokens': [event['id']]})
@@ -608,6 +616,7 @@ class SpeechSystem:
             if 'first_acoustic_chunk_started_at' in r:
                 stats['first_acoustic_chunk_started_ms'] = (r['first_acoustic_chunk_started_at'] - start) * 1000
                 stats['first_acoustic_chunk_event'] = r.get('first_acoustic_chunk_event')
+            stats['cosyvoice_llm_timings'] = r.get('cosyvoice_llm_timings', [])
             stats['qwen_generation_ms'] = stats['qwen_finished_ms'] - stats['tts_ready_ms']
             stats['qwen_tokens_per_second'] = stats['qwen_output_tokens'] * 1000 / stats['qwen_generation_ms'] if stats['qwen_generation_ms'] > 0 else None
             stats['text_to_first_pcm_ms'] = stats['first_audio_ms'] - stats['first_text_ms']
