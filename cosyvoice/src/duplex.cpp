@@ -11,7 +11,7 @@ int main(int argc,char**argv){signal(SIGPIPE,SIG_IGN);int fd=dup(1);dup2(2,1);tr
   const auto type=j.at("type").get<std::string>();
   // Speech tokens are forwarded to the acoustic owner.  Coordination events
   // are forwarded to the protocol owner as well; they are not model tokens.
-  if(type=="speech_token"||type=="need_more_text")emit(j);
+  if(type=="speech_token"||type=="need_more_text"||type=="llm_chunk_timing")emit(j);
  };s.reset();s.forward();
  Mapped voice(cfg.file("voice_bin"),cfg.file("voice_json"));
  auto pt=voice.vec<int>("prompt_text"),ps=voice.vec<int>("prompt_tokens");emit({{"type","global_ready"},{"engine_loads",1},{"warmups",1}});

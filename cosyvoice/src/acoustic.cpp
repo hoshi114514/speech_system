@@ -4,6 +4,7 @@ struct Streaming {
  static constexpr int FIRST_TOKENS=20, NEXT_TOKENS=25, LOOKAHEAD=3;
  fs::path out;Mapped aux,voice;cudaStream_t stream{};Engine encoder,estimator,hift;Buffer mel,originalNoise;
  std::vector<int> prompt,history,pending;std::vector<float> historicalMel;std::vector<float> cacheMel,cacheSource,cacheSpeech;size_t offset=0,samples=0,index=0;std::ofstream joined, timing; bool firstTrace=true,warming=false,firstChunkStarted=false; J flowSteps; uint64_t generation=0;
+ double lastFlowMs=0,lastHifiMs=0;
  Streaming(const fs::path&o,const NativeConfig& cfg):out(o),aux(cfg.file("aux_bin"),cfg.file("aux_json")),voice(cfg.file("voice_bin"),cfg.file("voice_json")),encoder(cfg.file("flow_encoder")),estimator(cfg.file("flow_estimator")),hift(cfg.file("hift_engine")){
   fs::create_directories(out);ck(cudaStreamCreate(&stream));prompt=voice.vec<int>("prompt_tokens");joined.open(out/"all.f32",std::ios::binary);timing.open(out/"timing.json");timing<<"[";
  }
@@ -22,6 +23,7 @@ struct Streaming {
             s[i]=__half2float(__float2half(v));
         }return s;
     }std::vector<float> synth(const std::vector<int>&tokens,int start,int history,int emit) {
+        auto flowBegun=std::chrono::steady_clock::now();
         require(!tokens.empty(),"No speech tokens");
         require(history>=0&&history<=25&&historicalMel.size()==size_t(80*2*history),"Flow historical Mel/token alignment");
         auto all=prompt;
@@ -109,6 +111,7 @@ struct Streaming {
             flowSteps.push_back({{"step",step},{"t",ts},{"next_t",te},{"dt",dt}});
         }
         require(estimatorCalls==4&&FLOW_STEPS==4,"Expected exactly four estimator calls");
+        lastFlowMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-flowBegun).count();
         std::vector<float> fullmel(80*t);
         for(int c=0;c<80;c++)std::copy_n(x.begin()+c*frames+pframes,t,fullmel.begin()+c*t);
         std::vector<float> result(80*emit*2);
@@ -141,14 +144,16 @@ struct Streaming {
   raw(out/("mel_"+std::to_string(index)+".f32"),m);
   std::vector<float> phase(9,0),noise(size_t(frames)*480*9),cache(frames*480,0);int cached=cacheSource.size();std::copy(cacheSource.begin(),cacheSource.end(),cache.begin());
   int64_t absolute=int64_t(offset)*960-(cached?3840:0);require(absolute>=0,"Negative HiFT absolute position");
+  auto hifiBegun=std::chrono::steady_clock::now();
   for(size_t i=0;i<noise.size();i++)noise[i]=randomAt(uint64_t(absolute)*9+i);
   hift.input("mel",{1,80,frames},m,stream);hift.input("phase_random",{1,9},phase,stream);hift.input("noise_random",{1,frames*480,9},noise,stream);hift.input("cache_source",{1,1,frames*480},cache,stream);hift.shape("cache_samples",{1});hift.buffer("cache_samples").upload(&cached,4,stream);hift.bind("cache_samples",hift.buffer("cache_samples").p);hift.run(stream);
   auto wave=hift.read("waveform",stream),source=hift.read("source",stream);for(int i=0;i<cached;i++)require(source[i]==cacheSource[i],"Source cache not preserved exactly");
+  lastHifiMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-hifiBegun).count();
   raw(out/("source_"+std::to_string(index)+".f32"),source);
   if(cached)for(int i=0;i<3840;i++){double a=0.54-0.46*std::cos(2*M_PI*i/7679.);double b=0.54-0.46*std::cos(2*M_PI*(i+3840)/7679.);wave[i]=float(wave[i]*a+cacheSpeech[i]*b);}
   if(!final){cacheMel.resize(80*8);for(int c=0;c<80;c++)std::copy_n(m.begin()+c*frames+frames-8,8,cacheMel.begin()+c*8);cacheSource.assign(source.end()-3840,source.end());cacheSpeech.assign(wave.end()-3840,wave.end());wave.resize(wave.size()-3840);}
   double sum=0;for(float v:wave){require(std::isfinite(v),"Nonfinite wave");sum+=double(v)*v;}raw(out/("chunk_"+std::to_string(index)+".f32"),wave);wav(out/("chunk_"+std::to_string(index)+".wav"),wave);joined.write((char*)wave.data(),wave.size()*4);joined.flush();
-  J row={{"generation",generation},{"type","pcm_chunk"},{"estimator_calls",FLOW_STEPS},{"encoder_calls",1},{"flow_steps",flowSteps},{"duration_seconds",wave.size()/24000.0},{"pcm_includes_file_write",true},{"index",index},{"token_start",offset},{"new_tokens",count},{"history_start",start},{"history_tokens",h},{"window_tokens",window},{"prompt_tokens",prompt.size()},{"prompt_frames",voice.shape("prompt_feat")[1]},{"lookahead",window.size()-h-count},{"mel_frames",frames},{"cached_source_samples",cached},{"source_overlap_exact",true},{"sample_start",samples},{"samples",wave.size()},{"final",final},{"rms",wave.empty()?0:std::sqrt(sum/wave.size())},{"elapsed_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count()}};
+  J row={{"generation",generation},{"type","pcm_chunk"},{"estimator_calls",FLOW_STEPS},{"encoder_calls",1},{"flow_steps",flowSteps},{"flow_ms",lastFlowMs},{"hifi_ms",lastHifiMs},{"duration_seconds",wave.size()/24000.0},{"pcm_includes_file_write",true},{"index",index},{"token_start",offset},{"new_tokens",count},{"history_start",start},{"history_tokens",h},{"window_tokens",window},{"prompt_tokens",prompt.size()},{"prompt_frames",voice.shape("prompt_feat")[1]},{"lookahead",window.size()-h-count},{"mel_frames",frames},{"cached_source_samples",cached},{"source_overlap_exact",true},{"sample_start",samples},{"samples",wave.size()},{"final",final},{"rms",wave.empty()?0:std::sqrt(sum/wave.size())},{"elapsed_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count()}};
   if(!firstTrace)timing<<",";firstTrace=false;timing<<row.dump();timing.flush();auto line=row.dump()+"\n";if(!warming)require(write(3,line.data(),line.size())==ssize_t(line.size()),"Acoustic event write failed");samples+=wave.size();offset+=count;index++;
   history.insert(history.end(),pending.begin(),pending.begin()+count);if(history.size()>25)history.erase(history.begin(),history.end()-25);pending.erase(pending.begin(),pending.begin()+count);
  }

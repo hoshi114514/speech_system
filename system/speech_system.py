@@ -212,6 +212,9 @@ class NativeTTS:
                     await self.command('acoustic', {'op': 'tokens', 'generation': g, 'tokens': [event['id']]})
                 elif worker == 'llm' and kind == 'done':
                     await self.command('acoustic', {'op': 'text_end', 'generation': g})
+                elif worker == 'acoustic' and kind == 'first_chunk_started':
+                    request.setdefault('first_acoustic_chunk_started_at', time.perf_counter())
+                    request['first_acoustic_chunk_event'] = event
                 elif kind == 'pcm_chunk':
                     await asyncio.wait_for(request['audio'].put(event), self.timeout)
             code = await p.wait()
@@ -552,7 +555,17 @@ class SpeechSystem:
                         gap_ms = now_ms - stats.get('last_audio_ms', now_ms)
                         stats['last_audio_ms'] = now_ms
                         timing('pcm_chunk_ready', index=event['index'], samples=event['samples'],
-                               audio_ms=event['samples'] / 24, gap_ms=round(gap_ms, 2))
+                               audio_ms=event['samples'] / 24, gap_ms=round(gap_ms, 2),
+                               native_elapsed_ms=event.get('elapsed_ms'),
+                               native_flow_ms=event.get('flow_ms'),
+                               native_hifi_ms=event.get('hifi_ms'),
+                               native_estimator_calls=event.get('estimator_calls'),
+                               native_encoder_calls=event.get('encoder_calls'),
+                               native_token_start=event.get('token_start'),
+                               native_new_tokens=event.get('new_tokens'),
+                               native_lookahead=event.get('lookahead'),
+                               native_duration_seconds=event.get('duration_seconds'),
+                               native_file_write_included=event.get('pcm_includes_file_write'))
                         if 'first_speech_token_at' in r and 'first_speech_token_ms' not in stats:
                             stats['first_speech_token_ms'] = (r['first_speech_token_at'] - start) * 1000
                             timing('first_tts_speech_token_observed',
@@ -592,6 +605,9 @@ class SpeechSystem:
             stats['audio_before_qwen_finished'] = stats.get('first_audio_ms', float('inf')) < stats['qwen_finished_ms']
             stats['audio_seconds'] = stats['samples'] / 24000
             stats['rtf_e2e'] = stats['total_ms'] / 1000 / stats['audio_seconds'] if stats['audio_seconds'] else None
+            if 'first_acoustic_chunk_started_at' in r:
+                stats['first_acoustic_chunk_started_ms'] = (r['first_acoustic_chunk_started_at'] - start) * 1000
+                stats['first_acoustic_chunk_event'] = r.get('first_acoustic_chunk_event')
             stats['qwen_generation_ms'] = stats['qwen_finished_ms'] - stats['tts_ready_ms']
             stats['qwen_tokens_per_second'] = stats['qwen_output_tokens'] * 1000 / stats['qwen_generation_ms'] if stats['qwen_generation_ms'] > 0 else None
             stats['text_to_first_pcm_ms'] = stats['first_audio_ms'] - stats['first_text_ms']

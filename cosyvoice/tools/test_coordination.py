@@ -167,6 +167,8 @@ def main():
         pair = NativePair(config, work)
         sends: list[tuple[float, str]] = []
         need_events: list[dict] = []
+        llm_timing: dict[int, dict] = {}
+        flow_hifi_timing: dict[int, dict] = {}
         first_started = None
         first_started_event = None
         first_pcm = None
@@ -204,7 +206,10 @@ def main():
                 # timeout and is intentionally generous for first-run GPU tactics.
                 worker, event = pair.wait_event(lambda _worker, _event: True, 180)
                 kind = event.get('type')
-                if kind == 'need_more_text' and worker == 'llm':
+                if kind == 'llm_chunk_timing' and worker == 'llm':
+                    llm_timing[event['chunk_index']] = event
+                    print('[LLM] ' + json.dumps(event, ensure_ascii=False), flush=True)
+                elif kind == 'need_more_text' and worker == 'llm':
                     cached = event.get('cached_text_tokens')
                     required = event.get('required_text_tokens')
                     if not isinstance(cached, int) or not isinstance(required, int):
@@ -225,6 +230,7 @@ def main():
                     print('[EVENT] ' + json.dumps(event, ensure_ascii=False), flush=True)
                 elif kind == 'pcm_chunk' and worker == 'acoustic':
                     pcm_events.append(event)
+                    flow_hifi_timing[event['index']] = event
                     chunk_path = output / f"chunk_{event['index']}.wav"
                     if not chunk_path.is_file():
                         raise AssertionError(f'PCM event has no native WAV: {event}')
@@ -281,6 +287,12 @@ def main():
                 'workers': {name: {'pid': proc.pid, 'returncode': proc.poll()}
                             for name, proc in pair.procs.items()},
                 'need_more_text_events': need_events,
+                'llm_chunk_timing': llm_timing,
+                'flow_hifi_timing': {index: {'flow_ms': event.get('flow_ms'),
+                                             'hifi_ms': event.get('hifi_ms'),
+                                             'chunk_wall_ms': event.get('elapsed_ms'),
+                                             'audio_ms': event.get('duration_seconds', 0) * 1000}
+                                     for index, event in flow_hifi_timing.items()},
                 'first_chunk_event': first_started_event,
             }
             print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)

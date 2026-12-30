@@ -8,6 +8,7 @@ struct Row { char kind; int id; };
 class BistreamSession {
 public:
     static constexpr int FILL=6563,EOS=6561;
+    static constexpr size_t FIRST_CHUNK_TOKENS=20,NEXT_CHUNK_TOKENS=25,LOOKAHEAD_TOKENS=3;
     Mapped aux;
     VoiceTokenizer tokenizer;
     cudaStream_t stream{};
@@ -25,6 +26,9 @@ public:
     std::mt19937 rng{12345};
     std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now();
     std::function<void(const J&)> sink;
+    std::chrono::steady_clock::time_point llmChunkBegun=std::chrono::steady_clock::now();
+    size_t llmChunkIndex=0,llmChunkTokens=0;
+    bool llmChunkFirst=true;
     BistreamSession(const NativeConfig& cfg):aux(cfg.file("aux_bin"),cfg.file("aux_json")) {
         ck(cudaStreamCreate(&stream));
         require(tokenizer.loadFromHF(cfg.file("tokenizer")),"tokenizer");
@@ -54,6 +58,7 @@ public:
         history.clear();events.clear();committed.clear();bytes.clear();forced.clear();forcedIndex=0;
         rng.seed(12345);nextFill=15;position=0;calls=0;cancelled=false;ended=done=waiting=false;
         start=std::chrono::steady_clock::now();event("reset");
+        llmChunkBegun=start;llmChunkIndex=0;llmChunkTokens=0;llmChunkFirst=true;
         if(!pt.empty()||!ps.empty()){
 #ifdef PREFIX_UNCACHED
             event("reference_pending",{{"rows",pending.size()},{"cached_before_ready",false}});
@@ -110,7 +115,11 @@ public:
                 if(final&&id==EOS){done=true;event("eos");return;}
                 throw std::runtime_error("Unexpected special token "+std::to_string(id));
             }
-            require(id>=0,"Negative speech ID");event("speech_token",{{"id",id},{"before_text_end",!ended}});pending={{'s',id}};
+            require(id>=0,"Negative speech ID");
+            if(llmChunkTokens==0)llmChunkBegun=std::chrono::steady_clock::now();
+            ++llmChunkTokens;
+            event("speech_token",{{"id",id},{"before_text_end",!ended}});pending={{'s',id}};
+            emitLlmChunkTiming(llmChunkFirst?FIRST_CHUNK_TOKENS:NEXT_CHUNK_TOKENS);
         }
         if(cancelled&&!done){done=true;event("cancelled");}
     }
@@ -124,6 +133,13 @@ public:
                                       {"reason",reason}});
         }
         waiting=true;
+    }
+    void emitLlmChunkTiming(size_t requiredTokens,bool final=false) {
+        if(llmChunkTokens>0&&(final||llmChunkTokens>=requiredTokens)){
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-llmChunkBegun).count();
+            event("llm_chunk_timing",{{"chunk_index",llmChunkIndex},{"speech_tokens",llmChunkTokens},{"required_tokens",requiredTokens},{"partial",final&&llmChunkTokens<requiredTokens},{"llm_ms",ms}});
+            ++llmChunkIndex;llmChunkTokens=0;llmChunkFirst=false;
+        }
     }
     void pushTokens(const std::vector<int>&ids){ensureOpen();if(ids.empty())return;for(int id:ids)require(id>=0&&id<151643,"Text ID out of base vocabulary (special/control IDs forbidden)");
         textCache.insert(textCache.end(),ids.begin(),ids.end());event("text_ids",{{"ids",ids}});
@@ -155,5 +171,6 @@ public:
     void finishText(){ensureOpen();validUTF8(bytes,true);ended=true;event("text_end");
         // Exact Python concat: lm_input (possibly already consumed on FILL), tail, task.
         appendText(textCache.size());pending.push_back({'l',1});decode(true);
+        emitLlmChunkTiming(llmChunkFirst?FIRST_CHUNK_TOKENS:NEXT_CHUNK_TOKENS,true);
     }
 };
